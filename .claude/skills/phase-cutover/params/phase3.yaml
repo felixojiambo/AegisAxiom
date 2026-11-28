@@ -22,7 +22,9 @@ plan_ref:
   - "§A6.2 Opportunity -> SOW creation as one transaction (3b, solutions_design.py:490)"
   - "§A7 server.py startup index block for these collections dies (3a)"
 
-census: "TO WRITE"            # .claude/plans/phase3a-census.md, phase3b-census.md, after step 0 is CLEAN
+census:
+  3a: {path: ".claude/plans/phase3a-census.md", date: "2026-11-28", tree: "103a14e", verdict: "STOP (S1-S6) -> PROCEED after D24-D30"}
+  3b: "TO WRITE"
 params_check:
   report: ".claude/plans/phase3-params-check.md"
   runs:
@@ -95,6 +97,10 @@ phase_3a:
         limit: "D8/D16 ONLY: _get_collection rejects if ANY candidate collection for the module is in the registry; candidates = live get_module_config + static AST scan of every register_module_config call."
       - path: backend/services/workflow_seeds.py
         limit: "D20 ONLY: retire sys_sow_auto_blocked / sys_sow_auto_in_progress (definitions + stored rows)"
+      - path: backend/models.py
+        limit: "D24 ONLY: extend Account, Contact, Deal, Opportunity, Commission (+ plan/referral fields), Product/Distributor/Dashboard as needed, CommissionTemplate, PartnerApplication, SOWMilestoneTemplate, DefaultResourceType with every key writers store (phase3a-census.md §4). No renames, no type changes of existing fields."
+      - path: backend/services/workflow_scheduler.py
+        limit: "D27 ONLY: scan_date_field_triggers skips a module whose collection is in the migrated registry, with a logged warning"
       - backend/db/models/__init__.py
       - path: backend/server.py
         limit: "ONLY startup indexes :586-597, :664-665, :675, :909-910 and the seed_default_resource_types wiring :511"
@@ -122,6 +128,13 @@ phase_3a:
         limit: "default_resource_types read :78 -> repository (D2); contracts read :85 -> contracts_legacy_read (D10)"
       - backend/seeds/seed_field_jobs.py               # accounts read :44
       - backend/services/ai/agents/deals.py
+      # D28 (S5): limited to 3a collection access sites
+      - {path: backend/cleanup_seed.py,                 limit: "3a collections (+ users, 2a) via repositories or delegate to seed_all.clean"}
+      - {path: backend/routes/projects_project.py,      limit: "_refuse_if_referenced :299 opportunities entry only"}
+      - {path: backend/auth_helper.py,                  limit: "get_deal_filter :383, get_account_filter :411, get_commission_filter :442 become explicit repository filter parameters (not raw dicts); D30 annotations"}
+      - {path: backend/services/ai/rbac.py,             limit: "deal_filter, commission_filter, opportunity_filter become explicit repository filter parameters"}
+      - {path: backend/services/ai/query_interpreter.py, limit: "build_deal/opportunity/commission_filters + :114 name search; reject any registry collection (guard check)"}
+      - {path: backend/services/ai/data_fetcher.py,     limit: "run_aggregations rejects any registry collection (guard check); deals/commissions agents call repository aggregate_for_ai"}
     docs:
       - CLAUDE.md                                      # shim table
       - backend/repositories/CONVENTIONS.md
@@ -129,6 +142,7 @@ phase_3a:
     - {name: opportunity_resource_assignments_legacy_read, reads: "db.opportunity_resource_assignments (routes/opportunities.py:1123)", deleted_in: "6"}
     - {name: hardware_material_requests_legacy_read, reads: "db.hardware_material_requests (routes/distributors.py:128 count)", deleted_in: "6"}
     - {name: contracts_legacy_read, reads: "db.contracts (routes/user_resource_types.py:85)", deleted_in: "4", note: "D10. Plan puts contracts in 4a."}
+    - {name: contracts_legacy_read, reads: "db.contracts (auth_helper.py: get_deal_filter :393, get_account_filter :422, get_invoice_filter :462, get_job_filter :511, get_project_filter :541, :558)", deleted_in: "4a", note: "D30. Annotated 2026-11-28 (pre-existing reads, now live shims in the CLAUDE.md table)."}
     - {name: opportunity_sows_legacy_read, reads: "db.opportunity_sows (routes/opportunities.py:1091)", deleted_in: "3b", note: "D15"}
   write_shims_created:   # D14. Cascades: commit the Postgres parent delete first, then run the Mongo cascade and log any failure.
     - {name: contracts_legacy_write, writes: "db.contracts.delete_many (routes/crm.py:227, delete_account cascade); db.contracts.insert_one (routes/opportunities.py:1212, convert_opportunity_to_deal)", deleted_in: "4a"}
@@ -149,6 +163,35 @@ phase_3a:
         alone leaves the stored rows live.
       verify: "grep: 0 hits for sys_sow_auto_ in live backend code; after a boot with SKIP_STARTUP_SEEDS=false, workflow_rules has 0 rows (deleted or not) with these rule_ids"
   shims_deleted: []
+  commissions_discriminator:   # D25. Derived; the documents carry no discriminator field.
+    column: "kind TEXT NOT NULL, indexed; NOT a model field and NOT returned on the DTO (writers never stored it, so returning it would add a key)"
+    rule:
+      - "plan         if the document has `tiers` (commissions.py:194-207 create_commission_plan; finance_referral_mrr.py:676 already uses {tiers: {$exists: true}} as the plan test)"
+      - "referral_mrr if source == 'referral_mrr' (finance_referral_mrr.py:739,754,892; these rows also set commission_type='referral_mrr')"
+      - "payout       otherwise (financials.py:278, crm.py, admin.py:682, seeds; models.Commission)"
+    precedence: "plan > referral_mrr > payout (no writer sets both tiers and source)"
+    writers: "each repository write method sets kind explicitly; there is no SQL-side derivation"
+  deferred_integrity:          # D26: FKs deliberately NOT created in 0006
+    - "contacts.account_id -> accounts (orphans possible today; delete_account does not touch contacts)"
+    - "opportunities.account_id -> accounts, opportunities.contact_id -> contacts"
+    - "commissions.deal_id -> deals (referral rows carry CSV deal ids)"
+    - "dashboards.user_id -> users"
+  behaviour_changes_to_declare_at_step_6:
+    - "D26: products.distributor_id FK ON DELETE SET NULL (today a distributor delete leaves dangling ids)"
+    - "D24: additive keys, present as null; listed by name per capture"
+  known_defects:               # recorded, NOT fixed in 3a
+    - id: KD1
+      owner: "the phase that migrates workflow_rules (NOT yet assigned to any phase in postgres-migration-plan.md; flagged for the operator)"
+      what: "workflow_scheduler.scan_date_field_triggers compares a datetime window against date fields stored as strings (deals.close_date, opportunities.close_date / desired_proposal_date), so date-triggered rules on these never match. After 3a the scan skips migrated collections with a warning (D27)."
+      where: "services/workflow_scheduler.py:85"
+    - id: KD2
+      owner: "whoever retires services/automation_engine.py"
+      what: "check_expected_completion_auto_progress queries/updates an embedded opportunities.sows array that no writer populates; always a no-op. 3a replaces it with explicit code returning the same result (D29)."
+      where: "services/automation_engine.py:696,707 (called from solutions_design.py:797)"
+    - id: KD3
+      owner: "whoever retires services/automation_engine.py"
+      what: "assignee_opportunity_count calls count_documents without await (returns a coroutine) and filters on non-existent assigned_to and stages discovery/negotiation. 3a replaces it with explicit code returning the same value (D29)."
+      where: "services/automation_engine.py:425"
   contract_endpoints:  # D9/D18: recorded Mongo-backed 2026-11-28 in contracts/captures/<name>.json
     - {path: "/api/accounts",                     capture: accounts_list}
     - {path: "/api/deals",                        capture: deals_list}
@@ -368,8 +411,50 @@ decisions:
     trigger: "re-run 2 R9 mechanism note: seed_system_workflows upserts by rule_id and resets deleted_at=None on boot"
     status: "approved; scheduled in 3a (phase_3a.retirements)"
     evidence: "services/workflow_seeds.py:109-160 (definitions), :377-403 (upsert + deleted_at reset)"
+  - date: "2026-11-28"
+    id: D24
+    decision: "S1: Extend the models in models.py with every key writers store. Amend CLAUDE.md section 3 to read: no dropped or retyped keys, and additive keys are allowed only when declared by name at step 6. The existing baselines keep catching drops and retypes."
+    trigger: "3a census S1: 'repositories return the existing models' vs byte-compatible shapes (PG returns every column; models narrower than stored docs)"
+    status: "approved; CLAUDE.md §3 amended 2026-11-28; models.py added to phase_3a scope"
+    evidence: "phase3a-census.md §5 (model add/drop table), §4 (column unions)"
+  - date: "2026-11-28"
+    id: D25
+    decision: "S2: One commissions table holding all three document kinds, plus an indexed discriminator column. If the documents carry no discriminator, derive it from their fields and record the rule."
+    trigger: "3a census S2: commissions holds plans, deal payouts and referral MRR lines, read undiscriminated"
+    status: "approved; derivation rule recorded in phase_3a.commissions_discriminator"
+    evidence: "commissions.py:194-207 (plan insert, tiers/totals); finance_referral_mrr.py:739,754,892 (source='referral_mrr', commission_type='referral_mrr'); financials.py:278, crm.py, seeds (payout lines, no source/tiers)"
+  - date: "2026-11-28"
+    id: D26
+    decision: "S3: Deals cascade from accounts. Products set their distributor to null, declared as a behaviour change at step 6. No other foreign keys, recorded as deferred integrity work."
+    trigger: "3a census S3: FK policy"
+    status: "approved; deferred FKs listed in phase_3a.deferred_integrity"
+    evidence: "crm.py:224-229 (existing account->deal cascade); phase3a-census.md §4"
+  - date: "2026-11-28"
+    id: D27
+    decision: "S4: The scheduler skips migrated collections with a logged warning. Record the string versus date comparison as a known defect owned by the phase that migrates workflow rules."
+    trigger: "3a census S4 / D-3: workflow_scheduler.scan_date_field_triggers reads db[collection]"
+    status: "approved; workflow_scheduler.py added to phase_3a scope (date-scan skip only); defect recorded in phase_3a.known_defects (KD1)"
+    evidence: "services/workflow_scheduler.py:85; crm.py:70, opportunities.py:44-45 (string date fields)"
+  - date: "2026-11-28"
+    id: D28
+    decision: "S5: Approved, limited to 3a collection access sites. The Mongo filter dicts from auth_helper.py and services/ai/rbac.py become explicit repository filter parameters, not raw dicts. The AI aggregation helper and query_interpreter.py must reject any collection in the migrated registry, using the same check as the workflow guard, so an AI query fails loudly instead of returning empty."
+    trigger: "3a census S5: five out-of-scope files reach 3a collections"
+    status: "approved; files added to phase_3a scope with limits"
+    evidence: "phase3a-census.md §2 (D-4, D-5, D-6), §6 S5"
+  - date: "2026-11-28"
+    id: D29
+    decision: "S6: Do not port the dead queries. Replace each with explicit code that returns exactly what it returns today, add a comment naming the original defect, pin each with a test and record both as defects for whoever retires automation_engine.py."
+    trigger: "3a census S6: automation_engine.py embedded-sows queries (:696, :707) and un-awaited count_documents (:425)"
+    status: "approved; defects recorded in phase_3a.known_defects (KD2, KD3)"
+    evidence: "services/automation_engine.py:425,696,707; solutions_design.py:797"
+  - date: "2026-11-28"
+    id: D30
+    decision: "Also fix now: annotate all six Mongo contracts reads in auth_helper.py with their owning phase and add them to the CLAUDE.md shim table."
+    trigger: "3a census §7: 6 unannotated db.contracts reads in a 2a-migrated file"
+    status: "implemented 2026-11-28: each annotated contracts_legacy_read (deleted in Phase 4a); CLAUDE.md shim table row added"
+    evidence: "auth_helper.py get_deal_filter, get_account_filter, get_invoice_filter, get_job_filter, get_project_filter (x2)"
 
 handoff: >-
-  Step 0 is CLEAN (re-run 2); D22 baselines thickened. Operator commits the
-  inputs, then starts /phase-cutover step 1 (census) for 3a. Plans-folder
-  tracking (D21) waits on the operator's redaction of repo-audit.md:526.
+  Census 3a = STOP, ruled by D24-D30. Operator commits the inputs; then 3a step 2
+  (migration + ORM models + repositories) begins. Plans-folder tracking (D21)
+  waits on the operator's redaction of repo-audit.md:526.
