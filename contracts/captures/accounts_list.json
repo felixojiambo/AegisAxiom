@@ -1,0 +1,81 @@
+{
+  "domain": "mongo (3a)",
+  "name": "accounts_list",
+  "request": {
+    "auth": true,
+    "method": "GET",
+    "path": "/api/accounts"
+  },
+  "sample": {
+    "items": [
+      {
+        "account_id": "acc_test_005",
+        "account_type": "company",
+        "address": "900 E 6th St, Austin TX 78702",
+        "assigned_agent_id": "user_test_agent",
+        "assigned_agent_name": "Natasha Romanoff",
+        "assigned_sales_rep_id": "user_test_salesrep",
+        "assigned_sales_rep_name": "Steve Rogers",
+        "created_at": "2026-10-19T18:48:34.020000",
+        "email": "<redacted:str>",
+        "industry": "Technology",
+        "is_partner": false,
+        "is_test_data": true,
+        "name": "Kord Industries",
+        "phone": "512-555-1005",
+        "qbo_customer_id": null,
+        "website": "https://kordindustries.test",
+        "zoho_account_id": null
+      },
+      {
+        "account_id": "acc_test_002",
+        "account_type": "company",
+        "address": "800 Congress Ave, Austin TX 78701",
+        "assigned_agent_id": "user_test_agent",
+        "assigned_agent_name": "Natasha Romanoff",
+        "assigned_sales_rep_id": "user_test_salesrep",
+        "assigned_sales_rep_name": "Steve Rogers",
+        "created_at": "2026-10-04T18:48:34.020000",
+        "email": "<redacted:str>",
+        "industry": "Logistics & Defense",
+        "is_partner": false,
+        "is_test_data": true,
+        "name": "LexCorp",
+        "phone": "512-555-1002",
+        "qbo_customer_id": null,
+        "website": "https://lexcorp.test",
+        "zoho_account_id": null
+      }
+    ],
+    "limit": 5000,
+    "skip": 0,
+    "total": 5
+  },
+  "shape": {
+    "items": [
+      {
+        "account_id": "str",
+        "account_type": "str",
+        "address": "str",
+        "assigned_agent_id": "str",
+        "assigned_agent_name": "str",
+        "assigned_sales_rep_id": "str",
+        "assigned_sales_rep_name": "str",
+        "created_at": "str",
+        "email": "str",
+        "industry": "str",
+        "is_partner": "bool",
+        "is_test_data": "bool",
+        "name": "str",
+        "phone": "str",
+        "qbo_customer_id": "null",
+        "website": "str",
+        "zoho_account_id": "null"
+      }
+    ],
+    "limit": "int",
+    "skip": "int",
+    "total": "int"
+  },
+  "status": 200
+}

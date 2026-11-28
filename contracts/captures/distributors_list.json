@@ -1,0 +1,48 @@
+{
+  "domain": "mongo (3a)",
+  "name": "distributors_list",
+  "request": {
+    "auth": true,
+    "method": "GET",
+    "path": "/api/admin/distributors"
+  },
+  "sample": {
+    "items": [
+      {
+        "contact_email": "<redacted:str>",
+        "contact_name": "Dana Dist",
+        "contact_phone": "555-0200",
+        "created_at": "2026-11-28T18:57:02.986000",
+        "distributor_id": "dist_0254b7eea3f3",
+        "name": "Baseline Distribution Co",
+        "notes": "Phase 3 baseline",
+        "status": "active",
+        "updated_at": "2026-11-28T18:57:02.986000",
+        "website": "https://dist.example.com/"
+      }
+    ],
+    "limit": 50,
+    "offset": 0,
+    "total": 1
+  },
+  "shape": {
+    "items": [
+      {
+        "contact_email": "str",
+        "contact_name": "str",
+        "contact_phone": "str",
+        "created_at": "str",
+        "distributor_id": "str",
+        "name": "str",
+        "notes": "str",
+        "status": "str",
+        "updated_at": "str",
+        "website": "str"
+      }
+    ],
+    "limit": "int",
+    "offset": "int",
+    "total": "int"
+  },
+  "status": 200
+}

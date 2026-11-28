@@ -37,13 +37,18 @@ still on Mongo. Three rules keep that honest (plan §A2, CONVENTIONS.md).
 2. **Cross-domain reads of migrated data go through that domain's repository** —
    never a raw query into another domain's tables, never Mongo.
 3. **Reads of unmigrated data from migrated code go through a narrow, read-only
-   shim named `*_legacy_read`**, carrying an inline annotation that names the
-   phase which deletes it. No shim may exist without a named executioner.
+   shim named `*_legacy_read`**; **writes from migrated code into unmigrated
+   collections go through a narrow shim named `*_legacy_write`** (e.g.
+   `contracts_legacy_write`). Each shim carries an inline annotation that names
+   the phase which deletes it. No shim may exist without a named executioner.
+   A write shim that cascades a delete runs **after** the Postgres parent delete
+   commits, and logs (does not swallow) any Mongo failure. (Phase 3, D14,
+   2026-11-28.)
 
 **Live shim inventory (keep this table current — it is a deliverable of every
 phase that adds or removes one):**
 
-| Shim | Reads | Deleted in |
+| Shim | Reads / writes | Deleted in |
 |---|---|---|
 | `ai_employees_legacy_read` | `db.ai_employees` (`auth_helper.py`) | Phase 8 |
 | `tenant_app_grants_legacy_read` | `db.tenant_app_grants` (`middleware/tenant_scoping.py`) | Phase 8 |

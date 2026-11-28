@@ -1,0 +1,86 @@
+{
+  "domain": "mongo (3a)",
+  "name": "opportunities_stats_by_stage",
+  "request": {
+    "auth": true,
+    "method": "GET",
+    "path": "/api/opportunities/stats/by-stage"
+  },
+  "sample": {
+    "closed_lost": {
+      "count": 1,
+      "total_amount": 18000
+    },
+    "closed_won": {
+      "count": 0,
+      "total_amount": 0
+    },
+    "negotiation_review": {
+      "count": 2,
+      "total_amount": 107000
+    },
+    "proposal_development": {
+      "count": 1,
+      "total_amount": 48000
+    },
+    "proposal_sent": {
+      "count": 2,
+      "total_amount": 120000
+    },
+    "prospect_lead": {
+      "count": 0,
+      "total_amount": 0
+    },
+    "prospect_opp": {
+      "count": 1,
+      "total_amount": 25000
+    },
+    "scoping_complete": {
+      "count": 0,
+      "total_amount": 0
+    },
+    "verbal_agreement": {
+      "count": 0,
+      "total_amount": 0
+    }
+  },
+  "shape": {
+    "closed_lost": {
+      "count": "int",
+      "total_amount": "int"
+    },
+    "closed_won": {
+      "count": "int",
+      "total_amount": "int"
+    },
+    "negotiation_review": {
+      "count": "int",
+      "total_amount": "int"
+    },
+    "proposal_development": {
+      "count": "int",
+      "total_amount": "int"
+    },
+    "proposal_sent": {
+      "count": "int",
+      "total_amount": "int"
+    },
+    "prospect_lead": {
+      "count": "int",
+      "total_amount": "int"
+    },
+    "prospect_opp": {
+      "count": "int",
+      "total_amount": "int"
+    },
+    "scoping_complete": {
+      "count": "int",
+      "total_amount": "int"
+    },
+    "verbal_agreement": {
+      "count": "int",
+      "total_amount": "int"
+    }
+  },
+  "status": 200
+}

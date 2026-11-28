@@ -1,0 +1,137 @@
+{
+  "domain": "mongo (3a)",
+  "name": "opportunities_list",
+  "request": {
+    "auth": true,
+    "method": "GET",
+    "path": "/api/opportunities?test_only=true"
+  },
+  "sample": {
+    "items": [
+      {
+        "account_id": "acc_test_003",
+        "account_name": "S.T.A.R. Labs",
+        "agent_of_record_id": "user_test_agent",
+        "agent_of_record_name": "Natasha Romanoff",
+        "amount": 72000,
+        "assigned_sales_ops_id": "user_test_salesrep",
+        "assigned_sales_ops_name": "Steve Rogers",
+        "attachments": [],
+        "call_recordings": [],
+        "commission_payment_method": "standard",
+        "contact_id": "con_test_006",
+        "contact_name": "Barry Allen",
+        "converted_at": null,
+        "converted_to_deal_id": null,
+        "created_at": "2026-11-13T18:48:34.020000",
+        "description": "Seed opportunity in negotiation_review stage for S.T.A.R. Labs.",
+        "desired_proposal_date": "2026-12-12",
+        "is_test_data": true,
+        "lines_of_business": [
+          "managed_services"
+        ],
+        "name": "S.T.A.R. Labs - Security Cameras",
+        "notes": [],
+        "opportunity_id": "opp_test_007",
+        "opportunity_owner_id": "user_test_salesrep",
+        "opportunity_owner_name": "Steve Rogers",
+        "priority": "high",
+        "stage": "negotiation_review",
+        "updated_at": "2026-11-25T18:48:34.020000"
+      },
+      {
+        "account_id": "acc_test_002",
+        "account_name": "LexCorp",
+        "agent_of_record_id": "user_test_agent",
+        "agent_of_record_name": "Natasha Romanoff",
+        "amount": 48000,
+        "assigned_sales_ops_id": "user_test_salesrep",
+        "assigned_sales_ops_name": "Steve Rogers",
+        "attachments": [],
+        "call_recordings": [],
+        "commission_payment_method": "standard",
+        "contact_id": "con_test_004",
+        "contact_name": "Lex Luthor",
+        "converted_at": null,
+        "converted_to_deal_id": null,
+        "created_at": "2026-11-08T18:48:34.020000",
+        "description": "Seed opportunity in proposal_sent stage for LexCorp.",
+        "desired_proposal_date": "2026-12-12",
+        "is_test_data": true,
+        "lines_of_business": [
+          "managed_services"
+        ],
+        "name": "LexCorp - Warehouse Cabling",
+        "notes": [],
+        "opportunity_id": "opp_test_006",
+        "opportunity_owner_id": "user_test_salesrep",
+        "opportunity_owner_name": "Steve Rogers",
+        "priority": "medium",
+        "stage": "proposal_sent",
+        "updated_at": "2026-11-25T18:48:34.020000"
+      }
+    ],
+    "limit": 500,
+    "skip": 0,
+    "total": 7
+  },
+  "shape": {
+    "items": [
+      {
+        "account_id": "str",
+        "account_name": "str",
+        "agent_of_record_id": "str",
+        "agent_of_record_name": "str",
+        "amount": "int",
+        "assigned_sales_ops_id": "str",
+        "assigned_sales_ops_name": "str",
+        "attachments": [
+          {
+            "attachment_id": "str",
+            "content_type": "str",
+            "file_path": "str",
+            "file_size": "int",
+            "filename": "str",
+            "stored_filename": "str",
+            "uploaded_at": "str",
+            "uploaded_by": "str",
+            "uploaded_by_name": "str"
+          }
+        ],
+        "call_recordings": [],
+        "commission_payment_method": "str",
+        "contact_id": "str",
+        "contact_name": "str",
+        "converted_at": "null",
+        "converted_to_deal_id": "null",
+        "created_at": "str",
+        "description": "str",
+        "desired_proposal_date": "str",
+        "is_test_data": "bool",
+        "lines_of_business": [
+          "str"
+        ],
+        "name": "str",
+        "notes": [
+          {
+            "created_at": "str",
+            "created_by": "str",
+            "created_by_name": "str",
+            "note_id": "str",
+            "text": "str"
+          }
+        ],
+        "opportunity_id": "str",
+        "opportunity_owner_id": "str",
+        "opportunity_owner_name": "str",
+        "priority": "str",
+        "stage": "str",
+        "updated_at": "str"
+      }
+    ],
+    "limit": "int",
+    "skip": "int",
+    "total": "int"
+  },
+  "status": 200
+}

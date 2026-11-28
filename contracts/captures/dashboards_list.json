@@ -1,0 +1,70 @@
+{
+  "domain": "mongo (3a)",
+  "name": "dashboards_list",
+  "request": {
+    "auth": true,
+    "method": "GET",
+    "path": "/api/dashboards"
+  },
+  "sample": {
+    "items": [
+      {
+        "created_at": "2026-11-28T18:56:46.531000",
+        "dashboard_id": "dash_7a4dcaccdd28",
+        "is_default": false,
+        "name": "Baseline Dashboard",
+        "order": 0,
+        "updated_at": "2026-11-28T18:56:46.632000",
+        "user_id": "user_d119bec76af2",
+        "widgets": [
+          {
+            "config": {
+              "range": "30d"
+            },
+            "layout": {
+              "h": 2,
+              "w": 4,
+              "x": 0,
+              "y": 0
+            },
+            "title": "Project Health",
+            "widget_id": "widget_14e43b6ed331",
+            "widget_type": "project_health"
+          }
+        ]
+      }
+    ],
+    "total": 1
+  },
+  "shape": {
+    "items": [
+      {
+        "created_at": "str",
+        "dashboard_id": "str",
+        "is_default": "bool",
+        "name": "str",
+        "order": "int",
+        "updated_at": "str",
+        "user_id": "str",
+        "widgets": [
+          {
+            "config": {
+              "range": "str"
+            },
+            "layout": {
+              "h": "int",
+              "w": "int",
+              "x": "int",
+              "y": "int"
+            },
+            "title": "str",
+            "widget_id": "str",
+            "widget_type": "str"
+          }
+        ]
+      }
+    ],
+    "total": "int"
+  },
+  "status": 200
+}

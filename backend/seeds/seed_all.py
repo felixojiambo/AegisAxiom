@@ -1030,8 +1030,9 @@ def build_opportunity_line_items() -> list[dict]:
 # CLEANUP + SEED
 # =========================================================================
 
+# `users` is NOT here: it lives in Postgres since Phase 2a and is replaced via
+# UserRepository in _replace_test_users_pg (Phase 3, D17).
 COLLECTIONS_TO_CLEAN = [
-    ("users", "is_test_data"),
     ("contractor_businesses", "is_test_data"),
     ("accounts", "is_test_data"),
     ("contacts", "is_test_data"),
@@ -1071,6 +1072,27 @@ async def clean(db) -> dict[str, int]:
         counts[coll_name] = r.deleted_count
 
     return counts
+
+
+async def _replace_test_users_pg(users: list[dict]) -> int:
+    """Delete and re-create the seed's test users in Postgres (Phase 3, D17).
+
+    Users moved to Postgres in Phase 2a; writing them to Mongo left dead copies
+    no code reads. Delete-by-id then create, in one transaction, so a re-run is
+    idempotent. An e-mail already held by a different, non-seed user raises
+    (unique constraint) instead of being overwritten.
+    """
+    from db.session import get_sessionmaker
+    from repositories.users import UserRepository
+
+    async with get_sessionmaker()() as pg:
+        async with pg.begin():
+            repo = UserRepository(pg)
+            for u in users:
+                await repo.delete_user(u["user_id"])
+            for u in users:
+                await repo.create_user(u)
+    return len(users)
 
 
 async def seed_all():
@@ -1118,7 +1140,9 @@ async def seed_all():
         summary[collection] = len(docs)
         print(f"  + {collection}: {len(docs)} docs")
 
-    await insert("users", build_users())
+    n_users = await _replace_test_users_pg(build_users())
+    summary["users (postgres)"] = n_users
+    print(f"  + users (postgres): {n_users} rows")
     await insert("contractor_businesses", build_contractor_businesses())
     await insert("accounts", build_accounts())
     await insert("contacts", build_contacts())

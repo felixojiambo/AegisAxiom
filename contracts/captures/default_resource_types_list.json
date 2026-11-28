@@ -1,0 +1,45 @@
+{
+  "domain": "mongo (3a)",
+  "name": "default_resource_types_list",
+  "request": {
+    "auth": true,
+    "method": "GET",
+    "path": "/api/admin/default-resource-types"
+  },
+  "sample": {
+    "default_resource_types": [
+      {
+        "created_at": "2026-07-19T12:38:11.796000",
+        "description": "Senior architect",
+        "is_active": true,
+        "name": "SR Architect",
+        "resource_type_id": "SR Architect",
+        "sell_rate": 225.0,
+        "updated_at": "2026-07-19T12:38:11.796000"
+      },
+      {
+        "created_at": "2026-07-19T12:38:11.796000",
+        "description": "Subject matter expert",
+        "is_active": true,
+        "name": "Consultant",
+        "resource_type_id": "Consultant",
+        "sell_rate": 200.0,
+        "updated_at": "2026-07-19T12:38:11.796000"
+      }
+    ]
+  },
+  "shape": {
+    "default_resource_types": [
+      {
+        "created_at": "str",
+        "description": "str",
+        "is_active": "bool",
+        "name": "str",
+        "resource_type_id": "str",
+        "sell_rate": "float",
+        "updated_at": "str"
+      }
+    ]
+  },
+  "status": 200
+}
