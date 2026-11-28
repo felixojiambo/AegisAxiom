@@ -389,6 +389,7 @@ async def get_deal_filter(user) -> dict:
     if user.role == "contractor":
         # Get all contract IDs where contractor is in resources
         db = get_db()
+        # contracts_legacy_read (Mongo; deleted in Phase 4a, when contracts migrate): contractor scope resolved from db.contracts. Read-only. (Phase 3 D30)
         contracts = await db.contracts.find(
             {"resources.user_id": user.user_id},
             {"_id": 0, "account_id": 1}
@@ -417,6 +418,7 @@ async def get_account_filter(user) -> dict:
     if user.role == "contractor":
         # Get all account IDs from contracts where contractor is in resources
         db = get_db()
+        # contracts_legacy_read (Mongo; deleted in Phase 4a, when contracts migrate): contractor scope resolved from db.contracts. Read-only. (Phase 3 D30)
         contracts = await db.contracts.find(
             {"resources.user_id": user.user_id},
             {"_id": 0, "account_id": 1}
@@ -456,6 +458,7 @@ async def get_invoice_filter(user) -> dict:
     if user.role == "contractor":
         # Get all contract IDs where contractor is in resources
         db = get_db()
+        # contracts_legacy_read (Mongo; deleted in Phase 4a, when contracts migrate): contractor scope resolved from db.contracts. Read-only. (Phase 3 D30)
         contracts = await db.contracts.find(
             {"resources.user_id": user.user_id},
             {"_id": 0, "contract_id": 1}
@@ -504,6 +507,7 @@ async def get_job_filter(user) -> dict:
     if user.role == "contractor":
         # Get all account IDs from contracts where contractor is in resources
         db = get_db()
+        # contracts_legacy_read (Mongo; deleted in Phase 4a, when contracts migrate): contractor scope resolved from db.contracts. Read-only. (Phase 3 D30)
         contracts = await db.contracts.find(
             {"resources.user_id": user.user_id},
             {"_id": 0, "account_id": 1}
@@ -533,6 +537,7 @@ async def get_project_filter(user) -> dict:
     if user.role == "contractor":
         # Get all contract IDs where contractor is in resources
         db = get_db()
+        # contracts_legacy_read (Mongo; deleted in Phase 4a, when contracts migrate): contractor scope resolved from db.contracts. Read-only. (Phase 3 D30)
         contracts = await db.contracts.find(
             {"resources.user_id": user.user_id},
             {"_id": 0, "contract_id": 1}
@@ -549,6 +554,7 @@ async def get_project_filter(user) -> dict:
             conditions.append({"account_id": user.account_id})
         # Also check if they're assigned to the contract
         db = get_db()
+        # contracts_legacy_read (Mongo; deleted in Phase 4a, when contracts migrate): contractor scope resolved from db.contracts. Read-only. (Phase 3 D30)
         contracts = await db.contracts.find(
             {"assigned_sales_rep_id": user.user_id},
             {"_id": 0, "contract_id": 1}
