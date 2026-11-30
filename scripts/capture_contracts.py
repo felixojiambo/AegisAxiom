@@ -31,6 +31,16 @@ THE CAPTURE DIRECTORY IS THE ENDPOINT LIST
       record audit_list --path /api/audit --domain "postgres (2b)"
       record roles_list policies_list            # re-record two existing files
 
+OPAQUE SUBTREES
+    A capture may declare `"opaque": ["items[].details", ...]`. These are paths in
+    the syntax the DIFF lines print. For an opaque path, compare still checks
+    that the key is present (added/removed at its parent) but skips the shape
+    beneath it. Use it only for payloads whose shape varies by design (a
+    per-event blob), and declare it in the capture file, never in this code. A
+    declared path that does not resolve in the stored shape fails compare and
+    record, so a typo or a renamed field cannot silently widen the gap.
+    `record` keeps an existing file's declaration; `--opaque PATH` replaces it.
+
 WHY SHAPE, NOT BYTES
     Plan §A2/§A3 move a domain's storage, not its API. A cutover is correct when
     the response *shape* is unchanged: no key added, no key removed, no key
@@ -192,11 +202,20 @@ def sanitize(value: Any, key: Optional[str] = None) -> Any:
 # --------------------------------------------------------------------------
 # Structural diff
 # --------------------------------------------------------------------------
-def diff_shape(expected: Any, actual: Any, path: str = "") -> List[str]:
+def diff_shape(expected: Any, actual: Any, path: str = "",
+               opaque: frozenset = frozenset()) -> List[str]:
     """Return human-readable structural differences. `+` added, `-` removed,
-    `~` retyped. A `null` on either side never counts as a retype."""
+    `~` retyped. A `null` on either side never counts as a retype.
+
+    `opaque` holds paths in the same syntax this function prints
+    (`items[].details`). The KEY at an opaque path is still checked by its
+    parent (added/removed), but nothing beneath it is compared: the subtree is a
+    payload whose shape varies by design. Which paths are opaque is declared
+    per capture file (`"opaque": [...]`), never in this code."""
     here = path or "<root>"
     out: List[str] = []
+    if path and path in opaque:
+        return out
 
     if isinstance(expected, dict) and isinstance(actual, dict):
         for k in sorted(set(expected) - set(actual)):
@@ -204,12 +223,12 @@ def diff_shape(expected: Any, actual: Any, path: str = "") -> List[str]:
         for k in sorted(set(actual) - set(expected)):
             out.append("+ {}.{} ({})".format(here, k, json_brief(actual[k])))
         for k in sorted(set(actual) & set(expected)):
-            out.extend(diff_shape(expected[k], actual[k], "{}.{}".format(here, k) if path else k))
+            out.extend(diff_shape(expected[k], actual[k], "{}.{}".format(here, k) if path else k, opaque))
         return out
 
     if isinstance(expected, list) and isinstance(actual, list):
         if expected and actual:
-            out.extend(diff_shape(expected[0], actual[0], here + "[]"))
+            out.extend(diff_shape(expected[0], actual[0], here + "[]", opaque))
         # An empty list on either side carries no shape information; the
         # endpoint simply had no rows this run. Not a contract change.
         return out
@@ -235,6 +254,30 @@ def diff_values(expected: Any, actual: Any, path: str = "") -> List[str]:
     if expected != actual:
         out.append("v {} ({!r} -> {!r})".format(here, expected, actual))
     return out
+
+
+def shape_paths(shape: Any, path: str = "") -> List[str]:
+    """Every path `diff_shape` can visit in `shape` (used to validate `opaque`)."""
+    out: List[str] = [path] if path else []
+    if isinstance(shape, dict):
+        for k, v in shape.items():
+            out.extend(shape_paths(v, "{}.{}".format(path, k) if path else k))
+    elif isinstance(shape, list) and shape:
+        out.extend(shape_paths(shape[0], (path or "<root>") + "[]"))
+    return out
+
+
+def load_opaque(stored: Dict[str, Any]) -> Tuple[frozenset, List[str]]:
+    """The capture's declared opaque paths, plus any that do not resolve in its
+    stored shape. An unresolvable path is an error: a typo would otherwise
+    silently compare everything, or a renamed field would silently stop being
+    opaque."""
+    raw = stored.get("opaque") or []
+    if not isinstance(raw, list) or not all(isinstance(p, str) and p for p in raw):
+        return frozenset(), ["opaque must be a list of non-empty path strings"]
+    known = set(shape_paths(stored.get("shape")))
+    bad = ["opaque path '{}' does not exist in the stored shape".format(p) for p in raw if p not in known]
+    return frozenset(raw), bad
 
 
 def json_brief(value: Any) -> str:
@@ -409,6 +452,18 @@ def cmd_record(args: argparse.Namespace) -> int:
                 dirty.append((spec["name"], offenders))
 
             out_path = os.path.join(args.dir, spec["name"] + ".json")
+            # Opaque declarations survive a re-record; --opaque replaces them.
+            opaque_decl = list(args.opaque) if args.opaque else []
+            if not opaque_decl and os.path.exists(out_path):
+                with open(out_path, "r", encoding="utf-8") as fh:
+                    opaque_decl = list(json.load(fh).get("opaque") or [])
+            if opaque_decl:
+                record["opaque"] = sorted(set(opaque_decl))
+                _, bad = load_opaque(record)
+                if bad:
+                    for b in bad:
+                        print("[contract] ERROR {} {}".format(spec["name"], b))
+                    return 1
             with open(out_path, "w", encoding="utf-8") as fh:
                 json.dump(record, fh, indent=2, sort_keys=True)
                 fh.write("\n")
@@ -459,10 +514,11 @@ def cmd_compare(args: argparse.Namespace) -> int:
             else:
                 status, payload = fetch(client, args.base_url, spec, token)
 
-            problems: List[str] = []
+            opaque, opaque_errors = load_opaque(stored)
+            problems: List[str] = ["! " + e for e in opaque_errors]
             if status != stored.get("status"):
                 problems.append("! status ({} -> {})".format(stored.get("status"), status))
-            problems.extend(diff_shape(stored.get("shape"), shape_of(payload)))
+            problems.extend(diff_shape(stored.get("shape"), shape_of(payload), opaque=opaque))
             if strict:
                 problems.extend(diff_values(stored.get("sample"), sanitize(payload)))
 
@@ -473,8 +529,9 @@ def cmd_compare(args: argparse.Namespace) -> int:
                     print("[contract] DIFF {} {}".format(spec["name"], p))
                 print("[contract] FAIL {}".format(spec["name"]))
             else:
-                print("[contract] OK {} status={} domain={}".format(
-                    spec["name"], status, stored.get("domain", "unknown")))
+                print("[contract] OK {} status={} domain={}{}".format(
+                    spec["name"], status, stored.get("domain", "unknown"),
+                    " opaque={}".format(",".join(sorted(opaque))) if opaque else ""))
 
     mode = "shape+values" if strict else "shape-only"
     if failures:
@@ -497,6 +554,8 @@ def main() -> int:
     ap.add_argument("--method", default="GET", help="record: method for --path (default GET)")
     ap.add_argument("--no-auth", action="store_true", help="record: --path request is unauthenticated")
     ap.add_argument("--domain", help="record: datastore label to store (overrides a re-recorded file's)")
+    ap.add_argument("--opaque", action="append", metavar="PATH",
+                    help="record: declare a subtree opaque (repeatable; replaces a re-recorded file's list)")
     # Value comparison is OFF by default: ids and timestamps are volatile, so a
     # value-strict default would cry wolf on every run and get switched off.
     ap.add_argument("--ignore-values", action="store_true", default=True,
