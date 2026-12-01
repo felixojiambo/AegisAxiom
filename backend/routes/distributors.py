@@ -10,9 +10,13 @@ from datetime import datetime, timezone
 from typing import Optional
 import uuid
 
-from pymongo.errors import DuplicateKeyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from database import get_db
+from db.session import get_session
+from repositories.distributors import DistributorsRepository, DuplicateDistributorName
+from repositories.products import ProductsRepository
+from services.api_time import api_doc
+from services.crm_legacy_shims import hardware_material_requests_legacy_read_count
 from auth_helper import get_current_user, has_perm
 from models import Distributor, DistributorCreate, DistributorUpdate
 from services.field_registry import register_fields, register_module_events, register_module_config
@@ -42,6 +46,7 @@ async def list_distributors(
     limit: int = 50,
     offset: int = 0,
     current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session),
 ):
     """List distributors. Defaults to active only unless status=all or a specific status is passed."""
     if not has_perm(current_user, "distributors.view"):
@@ -52,57 +57,47 @@ async def list_distributors(
     if offset < 0:
         raise HTTPException(status_code=400, detail="offset must be >= 0")
 
-    db = get_db()
-
     if status is None:
-        filt = {"status": "active"}
+        filt_status = "active"
     elif status == "all":
-        filt = {}
+        filt_status = None
     elif status in VALID_STATUSES:
-        filt = {"status": status}
+        filt_status = status
     else:
         raise HTTPException(
             status_code=400,
             detail=f"Invalid status. Must be 'all' or one of: {', '.join(VALID_STATUSES)}",
         )
 
-    total = await db.distributors.count_documents(filt)
-    distributors = await (
-        db.distributors.find(filt, {"_id": 0})
-        .sort("name", 1)
-        .skip(offset)
-        .limit(limit)
-        .to_list(limit)
-    )
-    return {"items": distributors, "total": total, "limit": limit, "offset": offset}
+    distributors, total = await DistributorsRepository(pg).list_distributors(
+        status=filt_status, offset=offset, limit=limit)
+    return {"items": [api_doc(d) for d in distributors], "total": total, "limit": limit, "offset": offset}
 
 
 @router.get("/distributors/{distributor_id}")
 async def get_distributor(
     distributor_id: str,
     current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session),
 ):
     if not has_perm(current_user, "distributors.view"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
 
-    db = get_db()
     # Admins need to see inactive distributors (to reactivate them), so don't
-    # filter on status here. The `deleted_at: None` clause is forward-compat
-    # with a hard-delete flag; today no distributor has `deleted_at` set so it
-    # acts as a pass-through but remains correct once one is introduced.
-    distributor = await db.distributors.find_one(
-        {"distributor_id": distributor_id, "deleted_at": None}, {"_id": 0},
-    )
+    # filter on status here. The Mongo `deleted_at: None` clause matched every
+    # row (no writer sets deleted_at) and ports as no filter (D33).
+    distributor = await DistributorsRepository(pg).get_distributor(distributor_id)
     if not distributor:
         raise HTTPException(status_code=404, detail="Distributor not found")
 
-    return distributor
+    return api_doc(distributor)
 
 
 @router.get("/distributors/{distributor_id}/stats")
 async def get_distributor_stats(
     distributor_id: str,
     current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session),
 ):
     """Return counts that the Procurement tab cards display.
 
@@ -113,19 +108,13 @@ async def get_distributor_stats(
     if not has_perm(current_user, "distributors.view"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
 
-    db = get_db()
-    distributor = await db.distributors.find_one(
-        {"distributor_id": distributor_id, "deleted_at": None}, {"_id": 0},
-    )
-    if not distributor:
+    if not await DistributorsRepository(pg).get_distributor(distributor_id):
         raise HTTPException(status_code=404, detail="Distributor not found")
 
-    linked_product_count = await db.products.count_documents({
-        "distributor_id": distributor_id,
-        "is_active": True,
-    })
+    linked_product_count = await ProductsRepository(pg).count_active_for_distributor(distributor_id)
 
-    open_request_count = await db.hardware_material_requests.count_documents({
+    # hardware_material_requests_legacy_read (Mongo; deleted in Phase 6)
+    open_request_count = await hardware_material_requests_legacy_read_count({
         "distributor_id": distributor_id,
         "status": {"$in": ["open", "sourcing"]},
         "deleted_at": None,
@@ -142,14 +131,13 @@ async def get_distributor_stats(
 async def create_distributor(
     data: DistributorCreate,
     current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session),
 ):
     if not has_perm(current_user, "distributors.create"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
 
     if data.status not in VALID_STATUSES:
         raise HTTPException(status_code=400, detail=f"Invalid status. Must be one of: {', '.join(VALID_STATUSES)}")
-
-    db = get_db()
 
     distributor_id = f"dist_{uuid.uuid4().hex[:12]}"
     now = datetime.now(timezone.utc)
@@ -169,14 +157,14 @@ async def create_distributor(
     }
 
     try:
-        await db.distributors.insert_one(distributor)
-    except DuplicateKeyError:
+        created = await DistributorsRepository(pg).create_distributor(distributor)
+    except DuplicateDistributorName:
         raise HTTPException(status_code=409, detail="Distributor with this name already exists")
-    distributor.pop("_id", None)
+    distributor = api_doc(created)
 
     await emit_event(
         "distributors", "created",
-        record=distributor,
+        record=created.model_dump(),
         user_id=current_user.user_id,
         user_email=current_user.email,
     )
@@ -189,15 +177,17 @@ async def update_distributor(
     distributor_id: str,
     data: DistributorUpdate,
     current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session),
 ):
     if not has_perm(current_user, "distributors.edit"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
 
-    db = get_db()
+    repo = DistributorsRepository(pg)
 
-    distributor = await db.distributors.find_one({"distributor_id": distributor_id}, {"_id": 0})
-    if not distributor:
+    existing = await repo.get_distributor(distributor_id)
+    if not existing:
         raise HTTPException(status_code=404, detail="Distributor not found")
+    distributor = existing.model_dump()
 
     if data.status is not None and data.status not in VALID_STATUSES:
         raise HTTPException(status_code=400, detail=f"Invalid status. Must be one of: {', '.join(VALID_STATUSES)}")
@@ -211,15 +201,15 @@ async def update_distributor(
         update_data[field] = value
 
     try:
-        await db.distributors.update_one({"distributor_id": distributor_id}, {"$set": update_data})
-    except DuplicateKeyError:
+        updated_m = await repo.update_distributor(distributor_id, update_data)
+    except DuplicateDistributorName:
         raise HTTPException(status_code=409, detail="Distributor with this name already exists")
 
-    updated = await db.distributors.find_one({"distributor_id": distributor_id}, {"_id": 0})
+    updated = api_doc(updated_m) if updated_m else None
 
     await emit_event(
         "distributors", "updated",
-        record=updated, old_record=distributor,
+        record=updated_m.model_dump() if updated_m else None, old_record=distributor,
         user_id=current_user.user_id,
         user_email=current_user.email,
     )
@@ -231,6 +221,7 @@ async def update_distributor(
 async def delete_distributor(
     distributor_id: str,
     current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session),
 ):
     """Soft delete by flipping status to inactive. Matches the Products module's
     is_active soft-delete pattern rather than the opportunities deleted_at pattern —
@@ -238,18 +229,17 @@ async def delete_distributor(
     if not has_perm(current_user, "distributors.delete"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
 
-    db = get_db()
+    repo = DistributorsRepository(pg)
 
-    distributor = await db.distributors.find_one({"distributor_id": distributor_id}, {"_id": 0})
-    if not distributor:
+    existing = await repo.get_distributor(distributor_id)
+    if not existing:
         raise HTTPException(status_code=404, detail="Distributor not found")
+    distributor = existing.model_dump()
 
-    await db.distributors.update_one(
-        {"distributor_id": distributor_id},
-        {"$set": {"status": "inactive", "updated_at": datetime.now(timezone.utc)}},
-    )
+    await repo.set_status(distributor_id, "inactive", at=datetime.now(timezone.utc))
 
-    updated = await db.distributors.find_one({"distributor_id": distributor_id}, {"_id": 0})
+    updated_m = await repo.get_distributor(distributor_id)
+    updated = updated_m.model_dump() if updated_m else None
 
     await emit_event(
         "distributors", "deleted",

@@ -1,6 +1,14 @@
 {
   "domain": "mongo (2b)",
   "name": "audit_list",
+  "opaque": [
+    "items[].details"
+  ],
+  "optional": [
+    "items[].event_type",
+    "items[].outcome",
+    "items[].severity"
+  ],
   "request": {
     "auth": true,
     "method": "GET",

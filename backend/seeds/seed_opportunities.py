@@ -12,7 +12,10 @@ import random
 # Add backend to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from database import init, get_db
+from repositories.accounts import AccountsRepository
+from repositories.contacts import ContactsRepository
+from repositories.opportunities import OpportunitiesRepository
+from repositories.users import UserRepository
 from models import OPPORTUNITY_STAGES
 from dotenv import load_dotenv
 
@@ -35,32 +38,36 @@ OPPORTUNITY_NAMES = [
 PRIORITIES = ["high", "medium", "low"]
 
 async def seed_opportunities():
-    """Create test opportunities across all stages."""
-    db = get_db()
+    """Create test opportunities across all stages (Postgres, Phase 3a)."""
+    from db.session import get_sessionmaker
+    async with get_sessionmaker()() as _pg:
+        async with _pg.begin():
+            await _seed_opportunities(_pg)
+
+
+async def _seed_opportunities(pg):
+    opps_repo = OpportunitiesRepository(pg)
     
     # Get some accounts to assign
-    accounts = await db.accounts.find({}, {"_id": 0, "account_id": 1, "name": 1}).limit(20).to_list(20)
+    accounts = [{"account_id": a.account_id, "name": a.name}
+                for a in await AccountsRepository(pg).list_first_accounts(20)]
     if not accounts:
         print("❌ No accounts found. Please seed accounts first.")
         return
     
     # Get admin user (Postgres users repository)
-    from db.session import get_sessionmaker
-    from repositories.users import UserRepository
-    _sm = get_sessionmaker()
-    async with _sm() as _pg:
-        _admins = await UserRepository(_pg).list_users(role="admin", limit=1)
+    _admins = await UserRepository(pg).list_users(role="admin", limit=1)
     admin_user = _admins[0].model_dump() if _admins else None
     if not admin_user:
         print("❌ No admin user found.")
         return
     
     # Check if opportunities already exist
-    existing_count = await db.opportunities.count_documents({"is_test_data": True})
+    existing_count = await opps_repo.count_opportunities(include_deleted=True, test_only=True)
     if existing_count > 0:
         print(f"⚠️  Found {existing_count} existing test opportunities. Deleting...")
-        result = await db.opportunities.delete_many({"is_test_data": True})
-        print(f"✓ Deleted {result.deleted_count} test opportunities")
+        deleted = await opps_repo.delete_test_opportunities()
+        print(f"✓ Deleted {deleted} test opportunities")
     
     print(f"\n🌱 Seeding Opportunity Management data...")
     print(f"   Using admin user: {admin_user['name']} ({admin_user['email']})")
@@ -82,10 +89,8 @@ async def seed_opportunities():
             account = random.choice(accounts)
             
             # Get contacts for this account
-            contacts = await db.contacts.find(
-                {"account_id": account["account_id"]},
-                {"_id": 0, "contact_id": 1, "name": 1}
-            ).limit(5).to_list(5)
+            contacts = [{"contact_id": c.contact_id, "name": c.name} for c in
+                        await ContactsRepository(pg).list_contacts_for_account(account["account_id"], limit=5)]
             
             contact = random.choice(contacts) if contacts else None
             
@@ -163,7 +168,7 @@ async def seed_opportunities():
     
     # Insert all opportunities
     if opportunities:
-        await db.opportunities.insert_many(opportunities)
+        await opps_repo.create_opportunities(opportunities)
         print(f"✓ Created {len(opportunities)} test opportunities")
     
     # Print summary by stage
@@ -178,5 +183,4 @@ async def seed_opportunities():
 
 
 if __name__ == "__main__":
-    init(os.environ["MONGO_URL"], os.environ["DB_NAME"])
     asyncio.run(seed_opportunities())

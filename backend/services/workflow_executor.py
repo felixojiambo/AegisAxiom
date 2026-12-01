@@ -4,12 +4,14 @@ Workflow Executor — Executes the 7 action types for matched workflow rules.
 Template variable interpolation supports {{record.field}} syntax in all action params.
 """
 
+import ast
 import re
 import asyncio
 import logging
 import time
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -86,16 +88,104 @@ def _build_context(event: dict, rule: dict) -> dict:
 # dynamic-path trace; harness retro 2026-11-27.)
 
 
-def _get_collection(module: str) -> str:
+#
+# Phase 3 D8/D16: field_registry keeps only the LAST register_module_config per
+# module name (a plain dict), and several names are registered more than once
+# (`sales_ops` -> opportunity_sows AND proposals; `finance` -> 7 collections), so
+# the live mapping alone depends on import order. The guard therefore checks
+# EVERY candidate collection for a module: the live mapping (which also covers
+# runtime ingestion registrations) UNION a static scan of every literal
+# register_module_config call in routes/ and services/. field_registry.py itself
+# is untouched (protected).
+
+_BACKEND_ROOT = Path(__file__).resolve().parents[1]
+# The one call whose arguments are runtime values: ingestion registers app slugs
+# at runtime. The live mapping covers those.
+_RUNTIME_REGISTRATION_SITES = {("services/ingestion/service.py", "register_fields_from_catalogue")}
+
+
+def _scan_module_registrations() -> Dict[str, frozenset]:
+    """module name -> every collection a literal register_module_config maps it to.
+
+    Module-level string constants are resolved (e.g. ai_dispatcher's MODULE_SLUG).
+    An unresolvable call outside _RUNTIME_REGISTRATION_SITES raises, so a new
+    dynamic registration cannot silently escape the guard.
+    """
+    found: Dict[str, set] = {}
+    for base in ("routes", "services"):
+        for path in sorted((_BACKEND_ROOT / base).rglob("*.py")):
+            if "__pycache__" in path.parts:
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            consts = {
+                t.id: node.value.value
+                for node in tree.body if isinstance(node, ast.Assign)
+                and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
+                for t in node.targets if isinstance(t, ast.Name)
+            }
+            rel = path.relative_to(_BACKEND_ROOT).as_posix()
+            parents = {c: p for p in ast.walk(tree) for c in ast.iter_child_nodes(p)}
+            for call in ast.walk(tree):
+                if not isinstance(call, ast.Call):
+                    continue
+                fname = getattr(call.func, "id", None) or getattr(call.func, "attr", None)
+                if fname != "register_module_config" or len(call.args) < 2:
+                    continue
+
+                def _val(node):
+                    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                        return node.value
+                    if isinstance(node, ast.Name):
+                        return consts.get(node.id)
+                    return None
+
+                module, collection = _val(call.args[0]), _val(call.args[1])
+                if module is None or collection is None:
+                    fn = parents.get(call)
+                    while fn is not None and not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        fn = parents.get(fn)
+                    if (rel, getattr(fn, "name", None)) in _RUNTIME_REGISTRATION_SITES:
+                        continue
+                    raise RuntimeError(
+                        f"workflow guard: cannot resolve register_module_config at {rel}:{call.lineno}; "
+                        "use literal/constant arguments or add the site to _RUNTIME_REGISTRATION_SITES"
+                    )
+                found.setdefault(module, set()).add(collection)
+    return {m: frozenset(c) for m, c in found.items()}
+
+
+_STATIC_MODULE_COLLECTIONS: Dict[str, frozenset] = _scan_module_registrations()
+
+
+def module_candidate_collections(module: str) -> frozenset:
+    """Every collection ``module`` can resolve to (live mapping ∪ static scan)."""
     config = get_module_config(module)
-    collection = config.get("collection", module) if config else module
+    live = config.get("collection", module) if config else module
+    return frozenset({live}) | _STATIC_MODULE_COLLECTIONS.get(module, frozenset())
+
+
+def refuse_migrated_collection(collection: str, *, context: str) -> None:
+    """Raise if ``collection`` is in the migrated registry. Shared with the AI data
+    path (D28: query_interpreter / data_fetcher must fail loudly, not return empty)."""
     phase = migrated_in(collection)
     if phase is not None:
         raise ValueError(
-            f"Workflow actions cannot target module '{module}': its collection "
-            f"'{collection}' is on PostgreSQL (Phase {phase}) and is not writable "
-            f"through workflow record actions."
+            f"{context}: collection '{collection}' is on PostgreSQL (Phase {phase}) "
+            f"and is not reachable through the Mongo path."
         )
+
+
+def _get_collection(module: str) -> str:
+    config = get_module_config(module)
+    collection = config.get("collection", module) if config else module
+    for candidate in sorted(module_candidate_collections(module)):
+        phase = migrated_in(candidate)
+        if phase is not None:
+            raise ValueError(
+                f"Workflow actions cannot target module '{module}': its collection "
+                f"'{candidate}' is on PostgreSQL (Phase {phase}) and is not writable "
+                f"through workflow record actions."
+            )
     return collection
 
 

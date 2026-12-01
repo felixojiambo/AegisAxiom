@@ -28,6 +28,8 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
+from conftest import call_route, seed_opportunities_from_fake
+
 
 # ---------------------------------------------------------------------------
 # Webhook signature helper
@@ -357,13 +359,36 @@ def _build_procurement_db(
     )
 
 
+# ---------------------------------------------------------------------------
+# HTTP seam (Phase 3a step 5, D42). Opportunities live in Postgres, reached
+# through the get_session override; the procurement collections stay on the
+# fake db, injected through the get_db override.
+# ---------------------------------------------------------------------------
+
+
+def _path(template, **params):
+    return template.format(**params)
+
+
+async def _api(make_client, db, user, method, path, *, body=None, params=None):
+    from database import get_db
+    from routes.sales_ops_procurement import router
+
+    return await call_route(make_client, [(router, "/api/sales-ops")], user, method, path,
+                            body=body, params=params, overrides={get_db: lambda: db})
+
+
+async def _seed_pg(pg_session, db):
+    await seed_opportunities_from_fake(pg_session, db)
+
+
+
 @pytest.mark.asyncio
-async def test_create_sourcing_request_lands_in_review_required_when_bot_unconfigured(monkeypatch):
+async def test_create_sourcing_request_lands_in_review_required_when_bot_unconfigured(pg_session, pg_app_client, monkeypatch):
     """Mode B: when the bot is not configured, every new sourcing
     request lands in review_required with the
     manual_review_required flag set so the Procurement queue
     surfaces it."""
-    from routes.sales_ops_procurement import create_procurement_sourcing_request
 
     monkeypatch.delenv("PROCUREMENT_BOT_BASE_URL", raising=False)
     monkeypatch.delenv("PROCUREMENT_BOT_API_KEY", raising=False)
@@ -388,6 +413,7 @@ async def test_create_sourcing_request_lands_in_review_required_when_bot_unconfi
             }
         ],
     )
+    await _seed_pg(pg_session, db)
     body = {
         "opportunity_id": "opp_synth",
         "sow_id": "sow_synth",
@@ -395,9 +421,7 @@ async def test_create_sourcing_request_lands_in_review_required_when_bot_unconfi
     }
     user = _user(["sales_ops.procurement.create"])
 
-    fresh = await create_procurement_sourcing_request(
-        data=body, db=db, current_user=user
-    )
+    fresh = await _api(pg_app_client, db, user, "POST", _path("/api/sales-ops/procurement/sourcing-requests"), body=body)
     assert fresh["status"] == "review_required"
     assert fresh["manual_review_required"] is True
     assert fresh["manual_review_reason"] == "bot_not_configured"
@@ -409,11 +433,10 @@ async def test_create_sourcing_request_lands_in_review_required_when_bot_unconfi
 
 
 @pytest.mark.asyncio
-async def test_create_sourcing_request_drops_line_items_from_other_opportunities(monkeypatch):
+async def test_create_sourcing_request_drops_line_items_from_other_opportunities(pg_session, pg_app_client, monkeypatch):
     """A caller cannot smuggle in a line item that does not belong
     to the requested opportunity. The route silently drops the
     invalid id from line_item_ids."""
-    from routes.sales_ops_procurement import create_procurement_sourcing_request
 
     monkeypatch.delenv("PROCUREMENT_BOT_BASE_URL", raising=False)
     monkeypatch.delenv("PROCUREMENT_BOT_API_KEY", raising=False)
@@ -439,13 +462,12 @@ async def test_create_sourcing_request_drops_line_items_from_other_opportunities
             },
         ],
     )
+    await _seed_pg(pg_session, db)
     body = {
         "opportunity_id": "opp_synth",
         "line_item_ids": ["li_owned", "li_other_opp"],
     }
-    fresh = await create_procurement_sourcing_request(
-        data=body, db=db, current_user=_user(["sales_ops.procurement.create"])
-    )
+    fresh = await _api(pg_app_client, db, _user(["sales_ops.procurement.create"]), "POST", _path("/api/sales-ops/procurement/sourcing-requests"), body=body)
     assert fresh["line_item_ids"] == ["li_owned"]
 
 

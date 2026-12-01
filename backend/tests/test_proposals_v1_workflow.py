@@ -30,6 +30,8 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import HTTPException
 
+from conftest import call_route, seed_opportunity
+
 os.environ.setdefault(
     "JWT_SECRET", "test-secret-for-unit-tests-only-not-for-production"
 )
@@ -166,6 +168,32 @@ def _make_db(*, sow_rows: list[dict] | None = None) -> SimpleNamespace:
 
 
 # ---------------------------------------------------------------------------
+# HTTP seam (Phase 3a step 5, D42). Opportunities live in Postgres, reached
+# through the get_session override; proposals and opportunity_sows stay on
+# the fake db, injected through the get_db override.
+# ---------------------------------------------------------------------------
+
+
+def _path(template: str, **params: str) -> str:
+    return template.format(**params)
+
+
+async def _api(make_client, db, user, method, path, *, body=None, params=None):
+    from database import get_db
+    from routes.proposals import router
+
+    return await call_route(make_client, [(router, "/api/sales-ops")], user, method, path,
+                            body=body, params=params, overrides={get_db: lambda: db})
+
+
+async def _seed_pg(pg_session, db) -> None:
+    """Copy the opportunity the Mongo stub would have returned into Postgres."""
+    opp = db.opportunities.find_one.return_value
+    if opp:
+        await seed_opportunity(pg_session, **opp)
+
+
+# ---------------------------------------------------------------------------
 # 1. sales_rep role grants
 # ---------------------------------------------------------------------------
 
@@ -190,85 +218,65 @@ def test_sales_rep_role_grants_proposal_send():
 
 
 @pytest.mark.asyncio
-async def test_create_generates_content_from_ready_sow():
-    from routes.proposals import create_proposal
+async def test_create_generates_content_from_ready_sow(pg_session, pg_app_client):
     from models import ProposalCreate
 
     db = _make_db()
-    result = await create_proposal(
-        opportunity_id=_OPP_ID,
-        body=ProposalCreate(sow_ids=[_SOW_READY]),
-        db=db,
-        current_user=_user("sales_ops.proposal.create"),
-    )
+    await _seed_pg(pg_session, db)
+    result = await _api(pg_app_client, db, _user("sales_ops.proposal.create"), "POST", _path("/api/sales-ops/opportunities/{opportunity_id}/proposal", opportunity_id=_OPP_ID), body=ProposalCreate(sow_ids=[_SOW_READY]))
     # The generator's output is stamped on the proposal.
-    assert (result.generated_content or "").strip(), "create must populate generated_content"
-    assert result.generated_summary
-    assert result.generation_source == "sow"
-    assert result.generation_source_hash
-    assert result.generated_at is not None
-    assert result.artifact_type == "inline_content"
-    assert "Synth executive summary." in result.generated_content
+    assert (result["generated_content"] or "").strip(), "create must populate generated_content"
+    assert result["generated_summary"]
+    assert result["generation_source"] == "sow"
+    assert result["generation_source_hash"]
+    assert result["generated_at"] is not None
+    assert result["artifact_type"] == "inline_content"
+    assert "Synth executive summary." in result["generated_content"]
 
 
 @pytest.mark.asyncio
-async def test_create_rejects_when_no_sow_is_ready_or_complete():
-    from routes.proposals import create_proposal
+async def test_create_rejects_when_no_sow_is_ready_or_complete(pg_session, pg_app_client):
     from models import ProposalCreate
 
     db = _make_db()
+    await _seed_pg(pg_session, db)
     with pytest.raises(HTTPException) as exc:
-        await create_proposal(
-            opportunity_id=_OPP_ID,
-            body=ProposalCreate(sow_ids=[_SOW_NOT_READY]),
-            db=db,
-            current_user=_user("sales_ops.proposal.create"),
-        )
+        await _api(pg_app_client, db, _user("sales_ops.proposal.create"), "POST", _path("/api/sales-ops/opportunities/{opportunity_id}/proposal", opportunity_id=_OPP_ID), body=ProposalCreate(sow_ids=[_SOW_NOT_READY]))
     assert exc.value.status_code == 400
     assert _SOW_NOT_READY in exc.value.detail
 
 
 @pytest.mark.asyncio
-async def test_create_does_not_mutate_source_sow():
+async def test_create_does_not_mutate_source_sow(pg_session, pg_app_client):
     """The route reads SOWs out of Mongo and hands them to the
     generator. The generator must return a draft without touching the
     SOW dicts. This locks the contract end-to-end."""
-    from routes.proposals import create_proposal
     from models import ProposalCreate
     import copy
 
     db = _make_db()
+    await _seed_pg(pg_session, db)
     sow_snapshot = copy.deepcopy(db.opportunity_sows._rows)
-    await create_proposal(
-        opportunity_id=_OPP_ID,
-        body=ProposalCreate(sow_ids=[_SOW_READY]),
-        db=db,
-        current_user=_user("sales_ops.proposal.create"),
-    )
+    await _api(pg_app_client, db, _user("sales_ops.proposal.create"), "POST", _path("/api/sales-ops/opportunities/{opportunity_id}/proposal", opportunity_id=_OPP_ID), body=ProposalCreate(sow_ids=[_SOW_READY]))
     assert db.opportunity_sows._rows == sow_snapshot
 
 
 @pytest.mark.asyncio
-async def test_create_marks_artifact_type_google_doc_when_url_supplied():
+async def test_create_marks_artifact_type_google_doc_when_url_supplied(pg_session, pg_app_client):
     """An explicit URL on create flips artifact_type to google_doc so
     the UI renders the doc as the primary view."""
-    from routes.proposals import create_proposal
     from models import ProposalCreate
 
     db = _make_db()
-    result = await create_proposal(
-        opportunity_id=_OPP_ID,
-        body=ProposalCreate(
+    await _seed_pg(pg_session, db)
+    result = await _api(pg_app_client, db, _user("sales_ops.proposal.create"), "POST", _path("/api/sales-ops/opportunities/{opportunity_id}/proposal", opportunity_id=_OPP_ID), body=ProposalCreate(
             sow_ids=[_SOW_READY],
             google_doc_url="https://docs.google.com/document/d/synth/edit",
-        ),
-        db=db,
-        current_user=_user("sales_ops.proposal.create"),
-    )
-    assert result.artifact_type == "google_doc"
+        ))
+    assert result["artifact_type"] == "google_doc"
     # I7. Proposal.google_doc_url is HttpUrl in Python. Cast to str at
     # the read site for string comparison.
-    assert str(result.google_doc_url).endswith("/edit")
+    assert str(result["google_doc_url"]).endswith("/edit")
 
 
 # ---------------------------------------------------------------------------
@@ -277,29 +285,16 @@ async def test_create_marks_artifact_type_google_doc_when_url_supplied():
 
 
 @pytest.mark.asyncio
-async def test_get_and_list_include_generated_content():
-    from routes.proposals import create_proposal, get_proposal, list_proposals_for_opportunity
+async def test_get_and_list_include_generated_content(pg_session, pg_app_client):
     from models import ProposalCreate
 
     db = _make_db()
-    created = await create_proposal(
-        opportunity_id=_OPP_ID,
-        body=ProposalCreate(sow_ids=[_SOW_READY]),
-        db=db,
-        current_user=_user("sales_ops.proposal.create"),
-    )
-    single = await get_proposal(
-        proposal_id=created.proposal_id,
-        db=db,
-        current_user=_user("sales_ops.proposal.view"),
-    )
+    await _seed_pg(pg_session, db)
+    created = await _api(pg_app_client, db, _user("sales_ops.proposal.create"), "POST", _path("/api/sales-ops/opportunities/{opportunity_id}/proposal", opportunity_id=_OPP_ID), body=ProposalCreate(sow_ids=[_SOW_READY]))
+    single = await _api(pg_app_client, db, _user("sales_ops.proposal.view"), "GET", _path("/api/sales-ops/proposals/{proposal_id}", proposal_id=created["proposal_id"]))
     assert "generated_content" in single and single["generated_content"]
     assert "google_doc_url" in single
-    listed = await list_proposals_for_opportunity(
-        opportunity_id=_OPP_ID,
-        db=db,
-        current_user=_user("sales_ops.proposal.view"),
-    )
+    listed = await _api(pg_app_client, db, _user("sales_ops.proposal.view"), "GET", _path("/api/sales-ops/opportunities/{opportunity_id}/proposals", opportunity_id=_OPP_ID))
     assert len(listed["items"]) == 1
     assert listed["items"][0]["generated_content"] == single["generated_content"]
 
@@ -310,28 +305,18 @@ async def test_get_and_list_include_generated_content():
 
 
 @pytest.mark.asyncio
-async def test_patch_can_edit_title_content_url():
-    from routes.proposals import create_proposal, update_proposal
+async def test_patch_can_edit_title_content_url(pg_session, pg_app_client):
     from models import ProposalCreate, ProposalUpdate
 
     db = _make_db()
-    created = await create_proposal(
-        opportunity_id=_OPP_ID,
-        body=ProposalCreate(sow_ids=[_SOW_READY]),
-        db=db,
-        current_user=_user("sales_ops.proposal.create"),
-    )
-    updated = await update_proposal(
-        proposal_id=created.proposal_id,
-        body=ProposalUpdate(
+    await _seed_pg(pg_session, db)
+    created = await _api(pg_app_client, db, _user("sales_ops.proposal.create"), "POST", _path("/api/sales-ops/opportunities/{opportunity_id}/proposal", opportunity_id=_OPP_ID), body=ProposalCreate(sow_ids=[_SOW_READY]))
+    updated = await _api(pg_app_client, db, _user("sales_ops.proposal.edit"), "PATCH", _path("/api/sales-ops/proposals/{proposal_id}", proposal_id=created["proposal_id"]), body=ProposalUpdate(
             title="Custom title",
             generated_content="Hand-edited body.",
             generated_summary="Hand-edited summary.",
             google_doc_url="https://docs.google.com/document/d/edited/edit",
-        ),
-        db=db,
-        current_user=_user("sales_ops.proposal.edit"),
-    )
+        ))
     assert updated["title"] == "Custom title"
     assert updated["generated_content"] == "Hand-edited body."
     assert updated["generated_summary"] == "Hand-edited summary."
@@ -340,76 +325,46 @@ async def test_patch_can_edit_title_content_url():
 
 
 @pytest.mark.asyncio
-async def test_patch_still_rejects_status_sent():
+async def test_patch_still_rejects_status_sent(pg_session, pg_app_client):
     """L2. PATCH must never reach status sent. The route raises 400
     with a fixed detail string before the transition table is
     consulted so the guard does not depend on the table being correct.
     POST /send remains the only path that may set sent and the only
     path that stamps sent_at, sent_by, and sent_to_email.
     """
-    from routes.proposals import create_proposal, update_proposal
     from models import ProposalCreate, ProposalUpdate
 
     db = _make_db()
-    created = await create_proposal(
-        opportunity_id=_OPP_ID,
-        body=ProposalCreate(sow_ids=[_SOW_READY]),
-        db=db,
-        current_user=_user("sales_ops.proposal.create"),
-    )
+    await _seed_pg(pg_session, db)
+    created = await _api(pg_app_client, db, _user("sales_ops.proposal.create"), "POST", _path("/api/sales-ops/opportunities/{opportunity_id}/proposal", opportunity_id=_OPP_ID), body=ProposalCreate(sow_ids=[_SOW_READY]))
     with pytest.raises(HTTPException) as exc:
-        await update_proposal(
-            proposal_id=created.proposal_id,
-            body=ProposalUpdate(status="sent"),
-            db=db,
-            current_user=_user("sales_ops.proposal.edit"),
-        )
+        await _api(pg_app_client, db, _user("sales_ops.proposal.edit"), "PATCH", _path("/api/sales-ops/proposals/{proposal_id}", proposal_id=created["proposal_id"]), body=ProposalUpdate(status="sent"))
     assert exc.value.status_code == 400
     assert "sent" in exc.value.detail
     assert "/send" in exc.value.detail
 
 
 @pytest.mark.asyncio
-async def test_patch_refuses_content_edits_on_locked_status():
+async def test_patch_refuses_content_edits_on_locked_status(pg_session, pg_app_client):
     """Once status is sent / accepted / rejected the snapshot the
     client received must stay frozen — content edits return 409. The
     J5 review cycle guard requires the proposal to be in
     ready_for_review before send, so the test promotes draft to
     ready_for_review first."""
-    from routes.proposals import create_proposal, send_proposal, update_proposal
     from models import ProposalCreate, ProposalSendRequest, ProposalUpdate
 
     db = _make_db()
+    await _seed_pg(pg_session, db)
     actor = _user(
         "sales_ops.proposal.create",
         "sales_ops.proposal.edit",
         "sales_ops.proposal.send",
     )
-    created = await create_proposal(
-        opportunity_id=_OPP_ID,
-        body=ProposalCreate(sow_ids=[_SOW_READY]),
-        db=db,
-        current_user=actor,
-    )
-    await update_proposal(
-        proposal_id=created.proposal_id,
-        body=ProposalUpdate(status="ready_for_review"),
-        db=db,
-        current_user=actor,
-    )
-    await send_proposal(
-        proposal_id=created.proposal_id,
-        body=ProposalSendRequest(),
-        db=db,
-        current_user=actor,
-    )
+    created = await _api(pg_app_client, db, actor, "POST", _path("/api/sales-ops/opportunities/{opportunity_id}/proposal", opportunity_id=_OPP_ID), body=ProposalCreate(sow_ids=[_SOW_READY]))
+    await _api(pg_app_client, db, actor, "PATCH", _path("/api/sales-ops/proposals/{proposal_id}", proposal_id=created["proposal_id"]), body=ProposalUpdate(status="ready_for_review"))
+    await _api(pg_app_client, db, actor, "POST", _path("/api/sales-ops/proposals/{proposal_id}/send", proposal_id=created["proposal_id"]), body=ProposalSendRequest())
     with pytest.raises(HTTPException) as exc:
-        await update_proposal(
-            proposal_id=created.proposal_id,
-            body=ProposalUpdate(generated_content="rewriting history"),
-            db=db,
-            current_user=actor,
-        )
+        await _api(pg_app_client, db, actor, "PATCH", _path("/api/sales-ops/proposals/{proposal_id}", proposal_id=created["proposal_id"]), body=ProposalUpdate(generated_content="rewriting history"))
     assert exc.value.status_code == 409
 
 
@@ -419,31 +374,22 @@ async def test_patch_refuses_content_edits_on_locked_status():
 
 
 @pytest.mark.asyncio
-async def test_regenerate_updates_content_and_version():
-    from routes.proposals import create_proposal, regenerate_proposal
+async def test_regenerate_updates_content_and_version(pg_session, pg_app_client):
     from models import ProposalCreate
 
     db = _make_db()
+    await _seed_pg(pg_session, db)
     actor = _user("sales_ops.proposal.create", "sales_ops.proposal.edit")
-    created = await create_proposal(
-        opportunity_id=_OPP_ID,
-        body=ProposalCreate(sow_ids=[_SOW_READY]),
-        db=db,
-        current_user=actor,
-    )
-    original_version = created.version
-    original_hash = created.generation_source_hash
+    created = await _api(pg_app_client, db, actor, "POST", _path("/api/sales-ops/opportunities/{opportunity_id}/proposal", opportunity_id=_OPP_ID), body=ProposalCreate(sow_ids=[_SOW_READY]))
+    original_version = created["version"]
+    original_hash = created["generation_source_hash"]
 
     # Mutate the SOW row to simulate Sales Ops editing the SOW before
     # regenerating. The route reads the latest row out of Mongo, so the
     # regenerated content reflects the change.
     db.opportunity_sows._rows[0]["executive_summary"] = "Pivoted scope."
 
-    regenerated = await regenerate_proposal(
-        proposal_id=created.proposal_id,
-        db=db,
-        current_user=actor,
-    )
+    regenerated = await _api(pg_app_client, db, actor, "POST", _path("/api/sales-ops/proposals/{proposal_id}/regenerate", proposal_id=created["proposal_id"]))
     assert regenerated["version"] == original_version + 1
     assert regenerated["generation_source_hash"] != original_hash
     assert "Pivoted scope." in regenerated["generated_content"]
@@ -452,76 +398,39 @@ async def test_regenerate_updates_content_and_version():
 
 
 @pytest.mark.asyncio
-async def test_regenerate_rejects_sent_proposal():
-    from routes.proposals import (
-        create_proposal,
-        regenerate_proposal,
-        send_proposal,
-        update_proposal,
-    )
+async def test_regenerate_rejects_sent_proposal(pg_session, pg_app_client):
     from models import ProposalCreate, ProposalSendRequest, ProposalUpdate
 
     db = _make_db()
+    await _seed_pg(pg_session, db)
     actor = _user(
         "sales_ops.proposal.create",
         "sales_ops.proposal.edit",
         "sales_ops.proposal.send",
     )
-    created = await create_proposal(
-        opportunity_id=_OPP_ID,
-        body=ProposalCreate(sow_ids=[_SOW_READY]),
-        db=db,
-        current_user=actor,
-    )
+    created = await _api(pg_app_client, db, actor, "POST", _path("/api/sales-ops/opportunities/{opportunity_id}/proposal", opportunity_id=_OPP_ID), body=ProposalCreate(sow_ids=[_SOW_READY]))
     # J5. The review cycle guard requires ready_for_review before send.
-    await update_proposal(
-        proposal_id=created.proposal_id,
-        body=ProposalUpdate(status="ready_for_review"),
-        db=db,
-        current_user=actor,
-    )
-    await send_proposal(
-        proposal_id=created.proposal_id,
-        body=ProposalSendRequest(),
-        db=db,
-        current_user=actor,
-    )
+    await _api(pg_app_client, db, actor, "PATCH", _path("/api/sales-ops/proposals/{proposal_id}", proposal_id=created["proposal_id"]), body=ProposalUpdate(status="ready_for_review"))
+    await _api(pg_app_client, db, actor, "POST", _path("/api/sales-ops/proposals/{proposal_id}/send", proposal_id=created["proposal_id"]), body=ProposalSendRequest())
     with pytest.raises(HTTPException) as exc:
-        await regenerate_proposal(
-            proposal_id=created.proposal_id,
-            db=db,
-            current_user=actor,
-        )
+        await _api(pg_app_client, db, actor, "POST", _path("/api/sales-ops/proposals/{proposal_id}/regenerate", proposal_id=created["proposal_id"]))
     assert exc.value.status_code == 409
 
 
 @pytest.mark.asyncio
-async def test_regenerate_permission_accepts_edit_or_create():
+async def test_regenerate_permission_accepts_edit_or_create(pg_session, pg_app_client):
     """Regenerate is a content rebuild; either edit or create perm
     qualifies. A viewer-only user is rejected with 403."""
-    from routes.proposals import create_proposal, regenerate_proposal
     from models import ProposalCreate
 
     db = _make_db()
-    created = await create_proposal(
-        opportunity_id=_OPP_ID,
-        body=ProposalCreate(sow_ids=[_SOW_READY]),
-        db=db,
-        current_user=_user("sales_ops.proposal.create"),
-    )
+    await _seed_pg(pg_session, db)
+    created = await _api(pg_app_client, db, _user("sales_ops.proposal.create"), "POST", _path("/api/sales-ops/opportunities/{opportunity_id}/proposal", opportunity_id=_OPP_ID), body=ProposalCreate(sow_ids=[_SOW_READY]))
     # Editor allowed.
-    await regenerate_proposal(
-        proposal_id=created.proposal_id,
-        db=db,
-        current_user=_user("sales_ops.proposal.edit"),
-    )
+    await _api(pg_app_client, db, _user("sales_ops.proposal.edit"), "POST", _path("/api/sales-ops/proposals/{proposal_id}/regenerate", proposal_id=created["proposal_id"]))
     # Viewer rejected.
     with pytest.raises(HTTPException) as exc:
-        await regenerate_proposal(
-            proposal_id=created.proposal_id,
-            db=db,
-            current_user=_user("sales_ops.proposal.view"),
-        )
+        await _api(pg_app_client, db, _user("sales_ops.proposal.view"), "POST", _path("/api/sales-ops/proposals/{proposal_id}/regenerate", proposal_id=created["proposal_id"]))
     assert exc.value.status_code == 403
 
 
@@ -531,14 +440,14 @@ async def test_regenerate_permission_accepts_edit_or_create():
 
 
 @pytest.mark.asyncio
-async def test_send_allowed_for_sales_rep_holding_proposal_send():
+async def test_send_allowed_for_sales_rep_holding_proposal_send(pg_session, pg_app_client):
     """The sales_rep role now grants sales_ops.proposal.send. A rep
     that holds it can flip status to sent once the proposal has been
     promoted to ready_for_review per the J5 review cycle guard."""
-    from routes.proposals import create_proposal, send_proposal, update_proposal
     from models import ProposalCreate, ProposalSendRequest, ProposalUpdate
 
     db = _make_db()
+    await _seed_pg(pg_session, db)
     rep = SimpleNamespace(
         user_id="u_synth_rep",
         email="rep@aegisaxiom.test",
@@ -550,24 +459,9 @@ async def test_send_allowed_for_sales_rep_holding_proposal_send():
             "sales_ops.proposal.send",
         ],
     )
-    created = await create_proposal(
-        opportunity_id=_OPP_ID,
-        body=ProposalCreate(sow_ids=[_SOW_READY]),
-        db=db,
-        current_user=rep,
-    )
-    await update_proposal(
-        proposal_id=created.proposal_id,
-        body=ProposalUpdate(status="ready_for_review"),
-        db=db,
-        current_user=rep,
-    )
-    sent = await send_proposal(
-        proposal_id=created.proposal_id,
-        body=ProposalSendRequest(sent_to_email="client@example.com"),
-        db=db,
-        current_user=rep,
-    )
+    created = await _api(pg_app_client, db, rep, "POST", _path("/api/sales-ops/opportunities/{opportunity_id}/proposal", opportunity_id=_OPP_ID), body=ProposalCreate(sow_ids=[_SOW_READY]))
+    await _api(pg_app_client, db, rep, "PATCH", _path("/api/sales-ops/proposals/{proposal_id}", proposal_id=created["proposal_id"]), body=ProposalUpdate(status="ready_for_review"))
+    sent = await _api(pg_app_client, db, rep, "POST", _path("/api/sales-ops/proposals/{proposal_id}/send", proposal_id=created["proposal_id"]), body=ProposalSendRequest(sent_to_email="client@example.com"))
     assert sent["status"] == "sent"
     assert sent["sent_by"] == rep.user_id
     assert sent["sent_at"] is not None
@@ -605,13 +499,13 @@ async def test_send_rejects_when_no_artifact_or_content():
 
 
 @pytest.mark.asyncio
-async def test_send_with_only_google_doc_url_succeeds():
+async def test_send_with_only_google_doc_url_succeeds(pg_session, pg_app_client):
     """Inline content is one valid artifact path. A Google Doc URL is
     the other — either alone is enough to mark sent."""
-    from routes.proposals import send_proposal
     from models import ProposalSendRequest
 
     db = _make_db()
+    await _seed_pg(pg_session, db)
     db.proposals.docs.append(
         {
             "proposal_id": "prop_synth_doc_only_001",
@@ -623,10 +517,5 @@ async def test_send_with_only_google_doc_url_succeeds():
             "generated_content": None,
         }
     )
-    sent = await send_proposal(
-        proposal_id="prop_synth_doc_only_001",
-        body=ProposalSendRequest(sent_to_email="client@example.com"),
-        db=db,
-        current_user=_user("sales_ops.proposal.send"),
-    )
+    sent = await _api(pg_app_client, db, _user("sales_ops.proposal.send"), "POST", _path("/api/sales-ops/proposals/{proposal_id}/send", proposal_id="prop_synth_doc_only_001"), body=ProposalSendRequest(sent_to_email="client@example.com"))
     assert sent["status"] == "sent"

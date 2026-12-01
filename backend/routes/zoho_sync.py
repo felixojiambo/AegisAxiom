@@ -3,8 +3,12 @@
 from fastapi import APIRouter, Depends, HTTPException
 from datetime import datetime, timezone
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from auth_helper import get_current_user, has_perm
 from database import get_db
+from db.session import get_session
+from repositories.deals import DealsRepository
 from models import ZohoDealUpdate, ZohoCommissionUpdate
 from services.zoho_service import ZohoService
 from services.field_registry import register_fields, register_module_events, register_module_config
@@ -39,7 +43,8 @@ def _parse_synced_at(doc: dict) -> datetime:
 # ──────────────────────────────────────────────
 
 @router.put("/deals/{zoho_id}")
-async def update_zoho_deal(zoho_id: str, data: ZohoDealUpdate, current_user=Depends(get_current_user)):
+async def update_zoho_deal(zoho_id: str, data: ZohoDealUpdate, current_user=Depends(get_current_user),
+                           pg: AsyncSession = Depends(get_session)):
     if not has_perm(current_user, "deals.edit.all"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
 
@@ -79,16 +84,15 @@ async def update_zoho_deal(zoho_id: str, data: ZohoDealUpdate, current_user=Depe
     await db.zoho_deals.update_one({"zoho_id": zoho_id}, {"$set": updates})
 
     # Also update the local deals collection if there's a linked record
-    linked = await db.deals.find_one({"zoho_deal_id": zoho_id}, {"_id": 0})
-    if linked:
-        deal_updates = {}
-        if "deal_name" in updates:
-            deal_updates["name"] = updates["deal_name"]
-        for f in ["stage", "amount", "close_date"]:
-            if f in updates:
-                deal_updates[f] = updates[f]
-        if deal_updates:
-            await db.deals.update_one({"zoho_deal_id": zoho_id}, {"$set": deal_updates})
+    deal_updates = {}
+    if "deal_name" in updates:
+        deal_updates["name"] = updates["deal_name"]
+    for f in ["stage", "amount", "close_date"]:
+        if f in updates:
+            deal_updates[f] = updates[f]
+    if deal_updates:
+        # No-op when no local deal carries this zoho_deal_id (as the Mongo find_one guard did).
+        await DealsRepository(pg).update_deal_by_zoho_id(zoho_id, deal_updates)
 
     doc = await db.zoho_deals.find_one({"zoho_id": zoho_id}, {"_id": 0})
     return {"success": True, "record": doc}

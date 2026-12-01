@@ -1,0 +1,22 @@
+{
+  "domain": "postgres (3a)",
+  "name": "commissions_summary",
+  "request": {
+    "auth": true,
+    "method": "GET",
+    "path": "/api/commissions/summary"
+  },
+  "sample": {
+    "count": 2,
+    "total_owed": 14250.0,
+    "total_paid": 9500.0,
+    "total_potential": 14250.0
+  },
+  "shape": {
+    "count": "int",
+    "total_owed": "float",
+    "total_paid": "float",
+    "total_potential": "float"
+  },
+  "status": 200
+}

@@ -1,0 +1,605 @@
+# Phase 3 — CRM & Sales core, split into 3a and 3b (D1).
+#
+# Written from .claude/plans/postgres-migration-plan.md (Phase 3 block; §A3,
+# §A3.1, §A4, §A6.1, §A6.2, §A7) and the step-0 runs recorded in
+# .claude/plans/phase3-params-check.md. Names only, with no secret values in this file.
+#
+# STATUS 2026-11-28: rulings D1-D21 recorded below. Step-0 re-run 2 = CLEAN.
+# Pre-census work ordered by the operator is done: D14 (CLAUDE.md rule), D17
+# (seed_all users), D18 (seed + SOW + 11 baselines). Next: census (3a first).
+#
+# 3a and 3b are separate /phase-cutover runs sharing this file. Each sub-phase
+# block lists its own collections / files / revision; `decisions` is shared.
+
+phase: "3"
+title: "CRM & Sales core. 3a: accounts, contacts, deals, opportunities, commissions and the other CRM collections. 3b: opportunity_sows and its child tables."
+plan_ref:
+  - "postgres-migration-plan.md Phase 3 block"
+  - "§A3 (opportunities notes/attachments JSONB; dashboards widgets JSONB; sow_milestone_templates milestones relational, bullets JSONB)"
+  - "§A3.1 opportunity_sows (3b)"
+  - "§A4 trigram GIN on CRM search columns"
+  - "§A6.1 opportunity_counters (per-year counter table, D4)"
+  - "§A6.2 Opportunity -> SOW creation as one transaction (3b, solutions_design.py:490)"
+  - "§A7 server.py startup index block for these collections dies (3a)"
+
+census:
+  3a: {path: ".claude/plans/phase3a-census.md", date: "2026-11-28", tree: "103a14e", verdict: "STOP (S1-S6) -> PROCEED after D24-D30"}
+  3b: "TO WRITE"
+params_check:
+  report: ".claude/plans/phase3-params-check.md"
+  runs:
+    - {date: "2026-11-28", run: "initial", tree: "b66773d", verdict: "GAPS", findings: "G1-G12"}
+    - {date: "2026-11-28", run: "re-run 1 (after D1-D11)", tree: "b66773d", verdict: "GAPS", findings: "R1-R9"}
+    - {date: "2026-11-28", run: "re-run 2 (after D12-D21)", tree: "b66773d + working tree", verdict: "CLEAN", findings: "none open; 2 caveats (thin baselines, subtasks correction)"}
+
+# ==========================================================================
+# 3a — CRM core
+# ==========================================================================
+phase_3a:
+  migration_revision: "0006_crm_sales_core"      # D1
+  down_revision: "0005_platform_core_rbac"
+  collections:   # refs = all-forms occurrences in live code at b66773d
+    - {name: accounts,               refs: 50}
+    - {name: contacts,               refs: 27}
+    - {name: deals,                  refs: 40}
+    - {name: opportunities,          refs: 65, note: "notes/attachments JSONB (§A3)"}
+    - {name: opportunity_counters,   refs: 2,  note: "D4: per-year counter table (year PK, seq), UPDATE ... RETURNING"}
+    - {name: commissions,            refs: 38, note: "D3: incl. the 4 guarded updates financials.py:317/343/379/417"}
+    - {name: commission_templates,   refs: 4,  note: "D6 (G5a)"}
+    - {name: products,               refs: 21}
+    - {name: distributors,           refs: 19}
+    - {name: dashboards,             refs: 15, note: "widgets JSONB (§A3)"}
+    - {name: default_resource_types, refs: 11, note: "D2: the plan's resources/resource-types"}
+    - {name: partner_applications,   refs: 8,  note: "D2: partners = accounts rows + partner_applications"}
+    - {name: sow_milestone_templates, refs: 10, note: "D6 (G5b). Not a child of opportunity_sows, so it goes in 3a by D1's letter. Re-run R8 asks to confirm."}
+  in_scope_files:
+    new:
+      - backend/alembic/versions/0006_crm_sales_core.py
+      - backend/db/models/crm.py               # AccountRow, ContactRow, DealRow, OpportunityRow, OpportunityCounterRow, PartnerApplicationRow
+      - backend/db/models/catalog.py           # ProductRow, DistributorRow, DefaultResourceTypeRow, SowMilestoneTemplateRow (+ child)
+      - backend/db/models/commissions.py       # CommissionRow, CommissionTemplateRow
+      - backend/db/models/dashboards.py
+      - backend/repositories/accounts.py
+      - backend/repositories/contacts.py
+      - backend/repositories/deals.py
+      - backend/repositories/opportunities.py  # incl. allocate_tracking_number (D4)
+      - backend/repositories/commissions.py    # incl. the 4 CAS (D3)
+      - backend/repositories/products.py
+      - backend/repositories/distributors.py
+      - backend/repositories/resource_types.py
+      - backend/repositories/partner_applications.py
+      - backend/repositories/sow_milestone_templates.py
+      - backend/repositories/dashboards.py
+      - backend/tests/test_crm_sales_core_pg.py
+      - backend/tests/test_crm_commissions_pg.py     # CAS race tests (D3)
+      - backend/tests/test_crm_numbering_pg.py       # D4: concurrency + year boundary
+      - backend/tests/test_crm_guards_pg.py          # D7 seed_all reject, D8 multi-registration guard
+      - contracts/captures/{accounts_list,deals_list,contacts_list,opportunities_list,opportunities_stats_by_stage,products_list,distributors_list,default_resource_types_list,commission_plans_list,dashboards_list,sow_detail}.json   # D9/D18, recorded 2026-11-28 (sow_detail is the 3b baseline)
+    in_domain_rewrites:
+      - backend/routes/crm.py                  # D14: cascades -> contracts/invoices/field_jobs_legacy_write
+      - backend/routes/contacts.py
+      - backend/routes/opportunities.py        # D14: :1212 -> contracts_legacy_write; D15: :1091 -> opportunity_sows_legacy_read
+      - backend/routes/products.py
+      - backend/routes/distributors.py
+      - backend/routes/dashboards.py
+      - backend/routes/default_resource_types.py   # incl. seed_default_resource_types
+      - backend/routes/commissions.py
+      - backend/routes/partners.py
+      - backend/routes/sow_milestone_templates.py
+      - backend/services/opportunity_numbering.py
+      - backend/seeds/seed_contacts.py
+      - backend/seeds/seed_test_contacts.py
+      - backend/seeds/seed_opportunities.py
+      - backend/seeds/seed_sow_products.py
+      - path: backend/seeds/seed_all.py
+        limit: "D17 (done before seeding, per D18): users via UserRepository. D7 (only after baselines are recorded, per D18): Phase 3a collections via repositories (hand-traced); insert() helper and clean() reject any registry collection with the workflow guard's check."
+      - path: backend/services/workflow_executor.py
+        limit: "D8/D16 ONLY: _get_collection rejects if ANY candidate collection for the module is in the registry; candidates = live get_module_config + static AST scan of every register_module_config call."
+      - path: backend/services/workflow_seeds.py
+        limit: "D20 ONLY: retire sys_sow_auto_blocked / sys_sow_auto_in_progress (definitions + stored rows)"
+      - path: backend/models.py
+        limit: "D24 ONLY: extend Account, Contact, Deal, Opportunity, Commission (+ plan/referral fields), Product/Distributor/Dashboard as needed, CommissionTemplate, PartnerApplication, SOWMilestoneTemplate, DefaultResourceType with every key writers store (phase3a-census.md §4). No renames, no type changes of existing fields."
+      - path: backend/services/workflow_scheduler.py
+        limit: "D27 ONLY: scan_date_field_triggers skips a module whose collection is in the migrated registry, with a logged warning"
+      - backend/db/models/__init__.py
+      - path: backend/server.py
+        limit: "ONLY startup indexes :586-597, :664-665, :675, :909-910 and the seed_default_resource_types wiring :511"
+    cross_domain_callers:     # 3a sites only. The census pins each one.
+      - {path: backend/routes/financials.py,            limit: "commissions (incl. CAS :317 :343 :379 :417) + accounts/deals reads. invoices stays Mongo (Phase 4b)."}
+      - {path: backend/routes/finance_commissions.py,   limit: "commissions sites only"}
+      - {path: backend/routes/finance_referral_mrr.py,  limit: "commissions site only"}
+      - {path: backend/services/ai/agents/commissions.py, limit: "commissions sites only"}
+      - {path: backend/routes/admin.py,                 limit: "accounts/deals/commissions/partner_applications sites only"}
+      - {path: backend/services/zoho_service.py,        limit: "accounts/deals sites only; zoho_* stay Mongo (D6, Phase 10)"}
+      - {path: backend/routes/zoho_sync.py,             limit: "deals sites only"}
+      - {path: backend/routes/solutions_design.py,      limit: "3a: opportunities reads only (5). SOW sites are 3b."}
+      - {path: backend/routes/sales_ops_procurement.py, limit: "3a: opportunities reads (4) + products writes (3). SOW sites are 3b."}
+      - {path: backend/routes/proposals.py,             limit: "3a (D13): opportunities write (1) + reads (5). SOW sites are 3b (D12)."}
+      - {path: backend/services/automation_engine.py,   limit: "3a (D13): opportunities write (1) + reads (5). SOW sites are 3b."}
+      - {path: backend/routes/fireflies.py,             limit: "3a: accounts/contacts/opportunities reads"}
+      - {path: backend/routes/hardware_material_requests.py, limit: "opportunities/products/distributors reads"}
+      - backend/routes/contracts.py                    # accounts/deals reads only
+      - backend/routes/field_services.py               # accounts/deals reads only
+      - backend/routes/operations.py                   # accounts read
+      - backend/routes/agent_dashboard.py              # accounts reads
+      - backend/routes/time_entries.py                 # deals reads
+      - backend/routes/contractor_businesses.py        # default_resource_types read :368
+      - path: backend/routes/user_resource_types.py
+        limit: "default_resource_types read :78 -> repository (D2); contracts read :85 -> contracts_legacy_read (D10)"
+      - backend/seeds/seed_field_jobs.py               # accounts read :44
+      - backend/services/ai/agents/deals.py
+      # D28 (S5): limited to 3a collection access sites
+      - {path: backend/cleanup_seed.py,                 limit: "3a collections (+ users, 2a) via repositories or delegate to seed_all.clean"}
+      - {path: backend/routes/projects_project.py,      limit: "_refuse_if_referenced :299 opportunities entry only"}
+      - {path: backend/auth_helper.py,                  limit: "get_deal_filter :383, get_account_filter :411, get_commission_filter :442 become explicit repository filter parameters (not raw dicts); D30 annotations"}
+      - {path: backend/services/ai/rbac.py,             limit: "deal_filter, commission_filter, opportunity_filter become explicit repository filter parameters"}
+      - {path: backend/services/ai/query_interpreter.py, limit: "build_deal/opportunity/commission_filters + :114 name search; reject any registry collection (guard check)"}
+      - {path: backend/services/ai/data_fetcher.py,     limit: "run_aggregations rejects any registry collection (guard check); deals/commissions agents call repository aggregate_for_ai"}
+    docs:
+      - CLAUDE.md                                      # shim table
+      - backend/repositories/CONVENTIONS.md
+  shims_created:      # D6 rule + D10. R4 adds one.
+    - {name: opportunity_resource_assignments_legacy_read, reads: "db.opportunity_resource_assignments (routes/opportunities.py:1123)", deleted_in: "6"}
+    - {name: hardware_material_requests_legacy_read, reads: "db.hardware_material_requests (routes/distributors.py:128 count)", deleted_in: "6"}
+    - {name: contracts_legacy_read, reads: "db.contracts (routes/user_resource_types.py:85)", deleted_in: "4", note: "D10. Plan puts contracts in 4a."}
+    - {name: contracts_legacy_read, reads: "db.contracts (auth_helper.py: get_deal_filter :393, get_account_filter :422, get_invoice_filter :462, get_job_filter :511, get_project_filter :541, :558)", deleted_in: "4a", note: "D30. Annotated 2026-11-28 (pre-existing reads, now live shims in the CLAUDE.md table)."}
+    - {name: opportunity_sows_legacy_read, reads: "db.opportunity_sows (routes/opportunities.py:1091)", deleted_in: "3b", note: "D15"}
+  write_shims_created:   # D14. Cascades: commit the Postgres parent delete first, then run the Mongo cascade and log any failure.
+    - {name: contracts_legacy_write, writes: "db.contracts.delete_many (routes/crm.py:227, delete_account cascade); db.contracts.insert_one (routes/opportunities.py:1212, convert_opportunity_to_deal)", deleted_in: "4a"}
+    - {name: invoices_legacy_write,  writes: "db.invoices.delete_many (routes/crm.py:226 delete_account, :355 delete_deal)", deleted_in: "4b"}
+    - {name: field_jobs_legacy_write, writes: "db.field_jobs.delete_many (routes/crm.py:228, delete_account cascade)", deleted_in: "5"}
+  retirements:          # D20 + D23
+    - what: "system workflow rules sys_sow_auto_blocked, sys_sow_auto_in_progress"
+      where: "services/workflow_seeds.py:109-160 (definitions) + stored workflow_rules rows"
+      action: >-
+        D23: (1) delete both definitions from the system-workflow list in
+        workflow_seeds.py, so seed_system_workflows can no longer upsert them;
+        (2) remove the two stored workflow_rules rows idempotently. Census pins how
+        (2) runs, e.g. at boot inside seed_system_workflows.
+      note: >-
+        Both halves are required. seed_system_workflows upserts by rule_id and resets
+        deleted_at=None on every boot (workflow_seeds.py:377-403), so a definition
+        left in the list would restore a soft-deleted row, and a removed definition
+        alone leaves the stored rows live.
+      verify: "D35 scope: (a) live backend code (CLAUDE.md §2 definition) outside services/workflow_seeds.py: 0 hits for sys_sow_auto_; (b) services/workflow_seeds.py: 0 hits inside SYSTEM_WORKFLOWS (no definition); hits allowed only in RETIRED_SYSTEM_WORKFLOW_IDS and its comments; params and decision records (.claude/) are out of scope and must name both ids. After a boot with SKIP_STARTUP_SEEDS=false, workflow_rules has 0 rows (deleted or not) with these rule_ids"
+  shims_deleted: []
+  commissions_discriminator:   # D25. Derived; the documents carry no discriminator field.
+    column: "kind TEXT NOT NULL, indexed; NOT a model field and NOT returned on the DTO (writers never stored it, so returning it would add a key)"
+    rule:
+      - "plan         if the document has `tiers` (commissions.py:194-207 create_commission_plan; finance_referral_mrr.py:676 already uses {tiers: {$exists: true}} as the plan test)"
+      - "referral_mrr if source == 'referral_mrr' (finance_referral_mrr.py:739,754,892; these rows also set commission_type='referral_mrr')"
+      - "payout       otherwise (financials.py:278, crm.py, admin.py:682, seeds; models.Commission)"
+    precedence: "plan > referral_mrr > payout (no writer sets both tiers and source)"
+    writers: "each repository write method sets kind explicitly; there is no SQL-side derivation"
+  deferred_integrity:          # D26: FKs deliberately NOT created in 0006
+    - "contacts.account_id -> accounts (orphans possible today; delete_account does not touch contacts)"
+    - "opportunities.account_id -> accounts, opportunities.contact_id -> contacts"
+    - "commissions.deal_id -> deals (referral rows carry CSV deal ids)"
+    - "dashboards.user_id -> users"
+  behaviour_changes_to_declare_at_step_6:
+    - "D26: products.distributor_id FK ON DELETE SET NULL (today a distributor delete leaves dangling ids)"
+    - "D24: additive keys, present as null; listed by name per capture"
+    - "D41: deals.account_id is null (was \"\") for a Zoho deal with no account; affects deals_list, contracts_closed_won_deals, contracts_deal_pipeline, contract_detail deals[]"
+    - "D43a: a soft-deleted opportunity no longer moves stage on proposal mark-client-sent"
+    - "D43b: referral-MRR commit finds the deal commission plan directly (get_plan_for_deal), not the first commissions doc"
+    - "D44: extra null keys and +00:00 timestamps on the uncaptured endpoints (contracts closed-won-deals, deal-pipeline, detail deals[]; /finance/commissions; financials commissions routes; admin partner-applications), declared by name per capture"
+  known_defects:               # recorded, NOT fixed in 3a
+    - id: KD1
+      owner: "Phase 8 (D31: workflow_rules, workflow_executions, automation_rules, triggered_alerts belong to Phase 8)"
+      what: "workflow_scheduler.scan_date_field_triggers compares a datetime window against date fields stored as strings (deals.close_date, opportunities.close_date / desired_proposal_date), so date-triggered rules on these never match. After 3a the scan skips migrated collections with a warning (D27)."
+      where: "services/workflow_scheduler.py:85"
+    - id: KD2
+      owner: "whoever retires services/automation_engine.py"
+      what: "check_expected_completion_auto_progress queries/updates an embedded opportunities.sows array that no writer populates; always a no-op. 3a replaces it with explicit code returning the same result (D29)."
+      where: "services/automation_engine.py:696,707 (called from solutions_design.py:797)"
+    - id: KD3
+      owner: "whoever retires services/automation_engine.py"
+      what: "assignee_opportunity_count calls count_documents without await (returns a coroutine) and filters on non-existent assigned_to and stages discovery/negotiation. 3a replaces it with explicit code returning the same value (D29)."
+      where: "services/automation_engine.py:425"
+    - id: KD4
+      owner: "Phase 4 (contracts, D51)"
+      what: "POST /api/contracts ignores is_test_data: the created document never stores the key, so test contracts are invisible to test_only filters (contracts deal-pipeline) and to seed cleanup by flag."
+      where: "routes/contracts.py create_contract (doc construction)"
+  test_debt:                   # D52: recorded, NOT fixed in 3a
+    - id: TD1
+      owner: "Phase 2b (policies)"
+      what: "7 tests in tests/test_policy_target_discovery.py mock Mongo db.policies, but services/policy_engine reads Postgres since 2b. Outcomes depend on the database DATABASE_URL points at (empty DB: reads raise; migrated DB: reads succeed). Identical on dev and the 3a working tree against the same DB."
+      tests: "TestEvaluateForEventAllowPath::test_policies_for_different_module_returns_allow, TestEvaluateForEventDenyPath::test_block_policy_returns_deny, ::test_deny_includes_reason, TestEvaluateForEventFailClosed::test_get_policies_exception_propagates, TestListTargetsIngested::test_returns_ingested_targets_from_policy_targets_collection, TestListTargetsNoDuplicates::test_ingested_events_deduplicated_within_entity, TestListTargetsMissingCollection::test_missing_collection_returns_native_only"
+  contract_endpoints:  # D9/D18: recorded Mongo-backed 2026-11-28 in contracts/captures/<name>.json
+    - {path: "/api/accounts",                     capture: accounts_list}
+    - {path: "/api/deals",                        capture: deals_list}
+    - {path: "/api/contacts?test_only=true",      capture: contacts_list,      note: "test_only: seed rows are hidden by default"}
+    - {path: "/api/opportunities?test_only=true", capture: opportunities_list, note: "D22: notes[0] (5 keys) + attachments[0] (9 keys) captured via opp_test_002; call_recordings[] still empty (not in D22)"}
+    - {path: "/api/opportunities/stats/by-stage", capture: opportunities_stats_by_stage}
+    - {path: "/api/admin/products",               capture: products_list,      note: "D22: prod_ec4b0ca84906, 15 item keys, linked to dist_0254b7eea3f3"}
+    - {path: "/api/admin/distributors",           capture: distributors_list,  note: "D22: dist_0254b7eea3f3, 10 item keys"}
+    - {path: "/api/admin/default-resource-types", capture: default_resource_types_list}
+    - {path: "/api/commission-management/plans",  capture: commission_plans_list}
+    - {path: "/api/dashboards",                   capture: dashboards_list,    note: "D22: dash_7a4dcaccdd28 owned by the env admin, 8 item keys, 1 widget (widgets[0] 5 keys)"}
+    - "/api/auth/me"         # regression
+    - "/api/roles"           # regression
+    - "/api/contracts"       # still-Mongo guard
+  smoke_migrated: "/api/accounts"
+  smoke_legacy: "/api/contracts"
+  test_paths: ["tests/test_crm_*_pg.py", "tests/test_platform_core_*_pg.py"]
+
+# ==========================================================================
+# 3b — SOWs (§A3.1)
+# ==========================================================================
+phase_3b:
+  migration_revision: "0007_crm_sows"            # D1 reserves 0007; name to confirm at claim
+  down_revision: "0006_crm_sales_core"
+  collections:
+    - {name: opportunity_sows, refs: 58, note: "parent + sow_milestones + sow_product_items + sow_people; prose_sections + milestone sub-arrays JSONB"}
+  in_scope_files:
+    new:
+      - backend/alembic/versions/0007_crm_sows.py
+      - backend/db/models/sows.py
+      - backend/repositories/sows.py
+      - backend/tests/test_crm_sows_pg.py        # round-trip vs a captured deep sample; §A6.2 transaction
+    cross_domain_callers:    # D1: SOW read/write call sites ONLY
+      - {path: backend/routes/solutions_design.py,      limit: "opportunity_sows sites only (9 writes, 13 reads); POST /opportunities/{id}/sow :490 becomes one transaction"}
+      - {path: backend/routes/sales_ops_procurement.py, limit: "opportunity_sows sites only (3 writes, 6 reads)"}
+      - {path: backend/services/orion/tools.py,         limit: "opportunity_sows sites only (3 writes, 4 reads)"}
+      - {path: backend/services/orion/sow_builder.py,   limit: "opportunity_sows sites only (1 write, 1 read)"}
+      - {path: backend/routes/fireflies.py,             limit: "opportunity_sows sites only (1 write, 1 read)"}
+      - {path: backend/services/automation_engine.py,   limit: "D1: swap SOW calls only (2 writes, 2 reads); nothing else"}
+      - {path: backend/routes/orion.py,                 limit: "D12: opportunity_sows sites only (3 writes, 4 reads)"}
+      - {path: backend/routes/proposals.py,             limit: "D12: opportunity_sows sites only (3 reads)"}
+      - {path: backend/routes/opportunities.py,         limit: "D15: replace opportunity_sows_legacy_read (:1091) with the SOW repository"}
+  shims_deleted:
+    - {name: opportunity_sows_legacy_read, note: "only if R4 is approved"}
+  contract_endpoints:
+    - {path: "/api/sales-ops/opportunities/opp_test_002/sow?lob=managed_services", capture: sow_detail, note: "sow_07ee8fbf281e: 2 milestones, 3 bullets, 2 subtasks, 3 product items, 3 contact roles, 2 BOA users, 2 prose sections, service_location. selected_*_ids empty."}
+  smoke_migrated: "/api/sales-ops/opportunities/opp_test_002/sow?lob=managed_services"
+  smoke_legacy: "/api/contracts"
+
+# ==========================================================================
+# Shared
+# ==========================================================================
+lane_note: >-
+  0006 (3a) and 0007 (3b) are reserved by D1. A concurrent lane must claim 0008+.
+  A collision is a STOP, not a renumber.
+
+protected:
+  - path: backend/services/field_registry.py
+    reason: "D8: the shared-slug fix lands in workflow_executor, not here."
+  - path: backend/db/models/users.py
+    reason: "Phase 2a."
+  - path: backend/repositories/users.py
+    reason: "Phase 2a. R6 asks whether seed_all may call it."
+  - path: backend/routes/contracts.py
+    reason: "Phase 4a domain. Only its accounts/deals reads switch. contracts.resource_types/resources are 4a child tables."
+
+new_env_flags: []
+sweeps: []
+
+stop_conditions:
+  - "Revision 0006 or 0007 appears in backend/alembic/versions/ or another params file before its sub-phase starts."
+  - "A stored workflow_rules row has an action whose module resolves (under any registration, D8) to a Phase 3 collection. FIRED 2026-11-28: sys_sow_auto_blocked, sys_sow_auto_in_progress (R9)."
+  - "The §A3.1 SOW mapping loses data against a captured deep Mongo sample. Do not flatten into JSONB to make it pass."
+  - "A cross-domain caller cannot receive an AsyncSession without restructuring beyond its limit."
+  - "Census finds a §A3.1 sub-array the plan assumes but the code lacks. (Corrected 2026-11-28: `subtasks` EXISTS as SOWBullet.subtasks, models.py:1826, a third level under bullets, not under milestones. The initial step-0 note was wrong.)"
+  - "seed_all.py cannot be fully hand-traced (D7). A green grep proves nothing for its dynamic db[collection]."
+
+# --------------------------------------------------------------------------
+# Decisions (standing rule 1). Never edit an approved entry; supersede it.
+# --------------------------------------------------------------------------
+decisions:
+  - date: "2026-11-28"
+    id: D1
+    decision: "Keep opportunity_sows in Phase 3 and split the phase. 3a covers accounts, contacts, deals, opportunities, commissions and the other CRM collections. 3b covers opportunity_sows and its child tables. In 3b, edit only the SOW read and write call sites in solutions_design.py, sales_ops_procurement.py, orion/tools.py, sow_builder.py, fireflies.py and automation_engine.py (the standard 2a caller switch). Do not extend automation_engine.py beyond swapping its SOW calls. The opportunity -> SOW creation at solutions_design.py:490 becomes one transaction in 3b. Reserve revisions 0006 for 3a and 0007 for 3b."
+    trigger: "G7: every opportunity_sows writer lives in a Phase 6/8 file"
+    status: "approved"
+    evidence: "phase3-params-check.md G7; re-run R1/R2 found gaps in the file list"
+  - date: "2026-11-28"
+    id: D2
+    decision: "Partners map to accounts rows plus partner_applications. Resources map to default_resource_types, which joins Phase 3."
+    trigger: "G1 (phantom partners), G2 (phantom resources/resource-types)"
+    status: "approved"
+    evidence: "routes/opportunities.py:63; routes/partners.py:12; routes/default_resource_types.py"
+  - date: "2026-11-28"
+    id: D3
+    decision: "Commissions migrate in Phase 3, including the four guarded updates in financials.py."
+    trigger: "G4: commissions claimed by Phases 3, 4b and 10"
+    status: "approved"
+    evidence: "routes/financials.py:317,343,379,417"
+  - date: "2026-11-28"
+    id: D4
+    decision: "Use a per-year counter table with UPDATE ... RETURNING. Add a concurrency test proving no duplicate numbers, including across a year boundary."
+    trigger: "G3: opportunity_counters resets per year; the plan's SEQUENCE cannot"
+    status: "approved"
+    evidence: "services/opportunity_numbering.py:1-35"
+  - date: "2026-11-28"
+    id: D5
+    decision: "Approve the G5 proposals in the report, with one rule: a collection that in-scope code only reads gets a named read-only shim with its owning phase; a collection that in-scope code writes must migrate in Phase 3 or stay written only by files outside Phase 3."
+    trigger: "G5: 12 unlisted collections"
+    status: "approved; write half amended by D14"
+    evidence: "re-run R3 (rule vs crm.py/opportunities.py cascade writes) and R4 asks how to apply it"
+  - date: "2026-11-28"
+    id: D6
+    decision: "G5 dispositions as proposed: commission_templates and sow_milestone_templates -> Phase 3; opportunity_line_items and opportunity_resource_assignments -> Phase 6 (+ opportunity_resource_assignments_legacy_read); zoho_deals and zoho_commissions -> Phase 10 (Phase 3 switches only the accounts/deals writes); account_mappings, local_commissions, referral_commissions -> Phase 10; referral_agreements -> Phase 6; account_operating_hours -> Phase 5."
+    trigger: "G5a-f, approved under D5"
+    status: "approved"
+    evidence: "phase3-params-check.md G5a-G5f"
+  - date: "2026-11-28"
+    id: D7
+    decision: "Trace seed_all.py by hand. Route its Phase 3 collections through repositories and make its dynamic insert helper reject any collection in the migrated registry, using the same check as the workflow guard."
+    trigger: "G6: seed_all.py writes via dynamic db[collection], invisible to the zero-grep"
+    status: "approved"
+    evidence: "seeds/seed_all.py:1064,1070,1117; re-run R6 (it inserts users today)"
+  - date: "2026-11-28"
+    id: D8
+    decision: "Fix the shared-slug gap without touching field_registry.py. The guard must resolve every registration for a module name and reject the write if any candidate collection is in the registry. Keep the stored workflow rules check before registration."
+    trigger: "G8: register_module_config is last-write-wins; sales_ops and finance have multiple registrations"
+    status: "approved"
+    evidence: "services/field_registry.py:105-110; re-run R5 (mechanism), R9 (stored rules hit)"
+  - date: "2026-11-28"
+    id: D9
+    decision: "Record all 11 baselines now, while the routes still run on Mongo, using /api/commission-management/plans for commissions."
+    trigger: "G9: no CRM contract captures exist"
+    status: "implemented 2026-11-28 (per D18); see contract_endpoints for capture names and thin spots"
+    evidence: "in-container count 2026-11-28"
+  - date: "2026-11-28"
+    id: D10
+    decision: "Fix G12 in this phase. Annotate user_resource_types.py:85 as contracts_legacy_read owned by Phase 4. The :78 read resolves through G2."
+    trigger: "G12: unannotated Mongo reads in 2a-migrated code"
+    status: "approved"
+    evidence: "routes/user_resource_types.py:78,85"
+  - date: "2026-11-28"
+    id: D11
+    decision: "Track .claude/plans/*.md and keep .txt logs ignored. Before changing .gitignore, grep .claude/plans for credential patterns and report any hit. Commit that change on its own."
+    trigger: "step-0 note: .gitignore:113 ignores .claude/plans/"
+    status: "superseded by D21"
+    evidence: "repo-audit.md:526 (43-char n8n token, also in 2 commits of git history)"
+  - date: "2026-11-28"
+    id: D12
+    decision: "R1: Add the SOW sites in routes/orion.py and routes/proposals.py to 3b."
+    trigger: "re-run 1 R1: two SOW-touching files missing from D1's 3b list"
+    status: "approved"
+    evidence: "orion.py 3 writes / 4 reads; proposals.py 3 reads (opportunity_sows)"
+  - date: "2026-11-28"
+    id: D13
+    decision: "R2: 'SOW calls only' applies to 3b. In 3a those files switch their opportunity and product calls like any cross-domain caller."
+    trigger: "re-run 1 R2: D1's automation_engine limit vs 3a opportunities sites"
+    status: "approved"
+    evidence: "automation_engine.py opportunities 1 write / 5 reads; see phase_3a.cross_domain_callers"
+  - date: "2026-11-28"
+    id: D14
+    decision: "R3: Writes from migrated code into unmigrated collections become named legacy write shims, such as contracts_legacy_write, each carrying the phase that deletes it. Update CLAUDE.md to allow named write shims alongside read shims. For cascade deletes, commit the Postgres parent delete first, then run the Mongo cascades and log any failure."
+    trigger: "re-run 1 R3: D5's write rule cannot hold for crm.py / opportunities.py cascade writes"
+    status: "approved; CLAUDE.md §2 rule 3 updated 2026-11-28. Amends the write half of D5."
+    evidence: "routes/crm.py:226-228,355; routes/opportunities.py:1212"
+  - date: "2026-11-28"
+    id: D15
+    decision: "R4: opportunity_sows_legacy_read is created in 3a and deleted in 3b."
+    trigger: "re-run 1 R4"
+    status: "approved"
+    evidence: "routes/opportunities.py:1091"
+  - date: "2026-11-28"
+    id: D16
+    decision: "R5: The guard checks the live mapping and a static scan of every register_module_config call."
+    trigger: "re-run 1 R5: field_registry keeps only the last registration"
+    status: "approved (mechanism for D8)"
+    evidence: "services/field_registry.py:105-110; services/ingestion/service.py:479"
+  - date: "2026-11-28"
+    id: D17
+    decision: "R6: Route users in seed_all.py through UserRepository. Do this before seeding for baselines."
+    trigger: "re-run 1 R6: seed_all.py writes users (migrated 2a) to Mongo"
+    status: "implemented 2026-11-28: _replace_test_users_pg (delete-by-id + create_user in one transaction); users removed from COLLECTIONS_TO_CLEAN; seed run wrote 8 users to Postgres"
+    evidence: "seeds/seed_all.py:1033 (COLLECTIONS_TO_CLEAN users), :1121 (insert users)"
+  - date: "2026-11-28"
+    id: D18
+    decision: "R7: Sequence. Apply R6, run seed_all.py, create one SOW with milestones, products and people through the API, then record all baselines. Every later seed_all change waits until after recording."
+    trigger: "re-run 1 R7: dev Mongo empty, so baselines would be vacuous"
+    status: "implemented 2026-11-28: seed_all run (91 Mongo docs + 8 PG users); SOW sow_07ee8fbf281e created via POST on opp_test_002/managed_services; 11 baselines recorded. D7 may now proceed (in step 3)."
+    evidence: "count_documents 2026-11-28: 0 rows in every Phase 3 collection except default_resource_types (12)"
+  - date: "2026-11-28"
+    id: D19
+    decision: "R8: sow_milestone_templates stays in 3a."
+    trigger: "re-run 1 R8"
+    status: "approved"
+    evidence: "not a child of opportunity_sows"
+  - date: "2026-11-28"
+    id: D20
+    decision: "R9: Retire both sys_sow_auto rules (sys_sow_auto_blocked, sys_sow_auto_in_progress) and record the retirement in params. They never worked because of the module collision. If SOW status automation is wanted later, it gets built in 3b as explicit code against the SOW repository."
+    trigger: "re-run 1 R9: stop condition fired (stored rules with update_field on sales_ops)"
+    status: "approved; retirement scheduled in 3a (see phase_3a.retirements)"
+    evidence: "services/workflow_seeds.py:109,141; sales_ops -> proposals by import order (server.py:99-100, proposals.py:215)"
+  - date: "2026-11-28"
+    id: D21
+    decision: "Plans folder: wait for the operator to redact the token in repo-audit.md. Then re-run the credential scan, and on zero hits track .claude/plans/*.md, keep .txt logs ignored and commit that change on its own."
+    trigger: "D11 hold (credential hit repo-audit.md:526)"
+    status: "approved; waiting on operator redaction"
+    evidence: "re-run 1 credential table"
+  - date: "2026-11-28"
+    id: D22
+    decision: "Before the census, create 1 product, 1 distributor, 1 admin-owned dashboard, and a note plus an attachment on an opportunity, all through the API. Re-record those four baselines and confirm each now captures item shapes."
+    trigger: "re-run 2 caveat 1: products_list, distributors_list, dashboards_list, opportunities_list were thin"
+    status: "implemented 2026-11-28: all four re-recorded with item shapes (verify-clean PASS); remaining empty list: opportunities_list call_recordings[]"
+    evidence: "phase3-params-check.md re-run 2, Baselines table"
+  - date: "2026-11-28"
+    id: D23
+    decision: "R9 addendum: in 3a, remove both sys_sow_auto definitions from the workflow seeder as well as the stored rows, so a boot cannot restore them."
+    trigger: "re-run 2 R9 mechanism note: seed_system_workflows upserts by rule_id and resets deleted_at=None on boot"
+    status: "approved; scheduled in 3a (phase_3a.retirements)"
+    evidence: "services/workflow_seeds.py:109-160 (definitions), :377-403 (upsert + deleted_at reset)"
+  - date: "2026-11-28"
+    id: D24
+    decision: "S1: Extend the models in models.py with every key writers store. Amend CLAUDE.md section 3 to read: no dropped or retyped keys, and additive keys are allowed only when declared by name at step 6. The existing baselines keep catching drops and retypes."
+    trigger: "3a census S1: 'repositories return the existing models' vs byte-compatible shapes (PG returns every column; models narrower than stored docs)"
+    status: "approved; CLAUDE.md §3 amended 2026-11-28; models.py added to phase_3a scope"
+    evidence: "phase3a-census.md §5 (model add/drop table), §4 (column unions)"
+  - date: "2026-11-28"
+    id: D25
+    decision: "S2: One commissions table holding all three document kinds, plus an indexed discriminator column. If the documents carry no discriminator, derive it from their fields and record the rule."
+    trigger: "3a census S2: commissions holds plans, deal payouts and referral MRR lines, read undiscriminated"
+    status: "approved; derivation rule recorded in phase_3a.commissions_discriminator"
+    evidence: "commissions.py:194-207 (plan insert, tiers/totals); finance_referral_mrr.py:739,754,892 (source='referral_mrr', commission_type='referral_mrr'); financials.py:278, crm.py, seeds (payout lines, no source/tiers)"
+  - date: "2026-11-28"
+    id: D26
+    decision: "S3: Deals cascade from accounts. Products set their distributor to null, declared as a behaviour change at step 6. No other foreign keys, recorded as deferred integrity work."
+    trigger: "3a census S3: FK policy"
+    status: "approved; deferred FKs listed in phase_3a.deferred_integrity"
+    evidence: "crm.py:224-229 (existing account->deal cascade); phase3a-census.md §4"
+  - date: "2026-11-28"
+    id: D27
+    decision: "S4: The scheduler skips migrated collections with a logged warning. Record the string versus date comparison as a known defect owned by the phase that migrates workflow rules."
+    trigger: "3a census S4 / D-3: workflow_scheduler.scan_date_field_triggers reads db[collection]"
+    status: "approved; workflow_scheduler.py added to phase_3a scope (date-scan skip only); defect recorded in phase_3a.known_defects (KD1)"
+    evidence: "services/workflow_scheduler.py:85; crm.py:70, opportunities.py:44-45 (string date fields)"
+  - date: "2026-11-28"
+    id: D28
+    decision: "S5: Approved, limited to 3a collection access sites. The Mongo filter dicts from auth_helper.py and services/ai/rbac.py become explicit repository filter parameters, not raw dicts. The AI aggregation helper and query_interpreter.py must reject any collection in the migrated registry, using the same check as the workflow guard, so an AI query fails loudly instead of returning empty."
+    trigger: "3a census S5: five out-of-scope files reach 3a collections"
+    status: "approved; files added to phase_3a scope with limits"
+    evidence: "phase3a-census.md §2 (D-4, D-5, D-6), §6 S5"
+  - date: "2026-11-28"
+    id: D29
+    decision: "S6: Do not port the dead queries. Replace each with explicit code that returns exactly what it returns today, add a comment naming the original defect, pin each with a test and record both as defects for whoever retires automation_engine.py."
+    trigger: "3a census S6: automation_engine.py embedded-sows queries (:696, :707) and un-awaited count_documents (:425)"
+    status: "approved; defects recorded in phase_3a.known_defects (KD2, KD3)"
+    evidence: "services/automation_engine.py:425,696,707; solutions_design.py:797"
+  - date: "2026-11-28"
+    id: D30
+    decision: "Also fix now: annotate all six Mongo contracts reads in auth_helper.py with their owning phase and add them to the CLAUDE.md shim table."
+    trigger: "3a census §7: 6 unannotated db.contracts reads in a 2a-migrated file"
+    status: "implemented 2026-11-28: each annotated contracts_legacy_read (deleted in Phase 4a); CLAUDE.md shim table row added"
+    evidence: "auth_helper.py get_deal_filter, get_account_filter, get_invoice_filter, get_job_filter, get_project_filter (x2)"
+
+  - date: "2026-11-28"
+    id: D31
+    decision: "workflow_rules, workflow_executions, automation_rules and triggered_alerts belong to Phase 8, so KD1 is owned by Phase 8. Update the Phase 8 block of postgres-migration-plan.md to match."
+    trigger: "D27/KD1 owner was unassigned in the plan"
+    status: "implemented 2026-11-28: KD1 owner = Phase 8; plan Phase 8 scope amended. FLAG: live code has no `workflow_executions`; it has workflow_rule_executions (4 sites) and workflow_date_trigger_log (2 sites). Recorded verbatim; the operator to confirm the names."
+    evidence: "AST/grep census: workflow_rules 24, automation_rules 17, triggered_alerts 9, workflow_rule_executions 4, workflow_date_trigger_log 2 sites"
+  - date: "2026-11-28"
+    id: D32
+    decision: "Contract fix: add support for opaque paths in capture files, where compare skips the shape of the named subtree. Mark items[].details as opaque in audit_list.json because audit details are a per-event payload by design. Record this as a harness change in its own commit, separate from 3a. Do not special-case audit inside the harness code."
+    trigger: "3a step-2 verify -All: contracts FAIL audit_list + items[].details.name (D22 dashboard.create audit event)"
+    status: "implemented 2026-11-28, uncommitted (the operator said 'do not commit'). Harness-commit file set: scripts/capture_contracts.py + contracts/captures/audit_list.json ONLY."
+    evidence: "capture_contracts.py: diff_shape(opaque=), load_opaque (unresolvable path = failure), record keeps/--opaque; audit_list.json +opaque: [items[].details]"
+  - date: "2026-11-28"
+    id: D33
+    decision: "Calls confirmed: (1) the is_active and deleted_at filters on never-written fields become no-ops, and opportunities.sows gets no column (behaviour unchanged); (2) the five create routes gaining null keys are approved, declared by name at step 6; (4) the AI aggregation method and the project reference count land in step 3 with their callers."
+    trigger: "phase3a-step2-notes.md judgement calls 2, 3, 5, 6"
+    status: "approved"
+    evidence: "phase3a-step2-notes.md"
+  - date: "2026-11-28"
+    id: D34
+    decision: "Timestamps: do not rely on returning plain dicts. Route every API timestamp through one serialization helper that emits +00:00, matching what 2b already shipped, and pin the format with a test."
+    trigger: "phase3a-step2-notes.md judgement call 4 (Pydantic JSON mode writes Z)"
+    status: "approved; helper = backend/services/api_time.py"
+    evidence: "live 2026-11-28: /api/roles, /api/audit, /api/admin/policies emit 'YYYY-MM-DDTHH:MM:SS.ffffff+00:00'. Mongo-era 3a baselines are naive ('…18:48:34.020000', no offset), so this is a declared VALUE change at step 6 (no shape change). Adjacent, not fixed: 2a /api/tenants and /api/auth/me emit 'Z'."
+  - date: "2026-11-30"
+    id: D35
+    decision: "D23: scope the sys_sow_auto check to live code and the workflow seeder only. Exclude params and decision records, which must name both IDs."
+    trigger: "phase_3a.retirements verify ('0 hits for sys_sow_auto_ in live backend code') vs the seeder's retirement list, which must name both ids to delete the stored rows, and the params/decision records, which must name them to record D20/D23"
+    status: "approved; retirements.verify restated per D35"
+    evidence: "services/workflow_seeds.py RETIRED_SYSTEM_WORKFLOW_IDS (+ its comment); .claude/skills/phase-cutover/params/phase3.yaml, .claude/plans/phase3-params-check.md"
+  - date: "2026-11-30"
+    id: D36
+    decision: "Contract ruling 1. Harness, own commit: the compare treats int and float as one JSON number type. Keep money columns as NUMERIC. Clarified 2026-11-30, after the operator was shown that 0006 had them as double precision: convert the money columns to NUMERIC now."
+    trigger: "3a step-3 verify -All: contracts int -> float retypes (deals/opportunities amount, commission amount_*, stats total_amount)"
+    status: "implemented 2026-11-30 (uncommitted): harness int/float = one number type; 0006 money columns NUMERIC (_m), ORM MONEY = Numeric(asdecimal=False) so Python sees float. Money set: deals/opportunities.amount, accounts.partner_total_revenue, products.cost_monthly/cost_one_time, default_resource_types.sell_rate, commissions.amount_owed/amount_paid/potential_amount/revenue/cost_value, commission_templates.cost_default. Rates/percentages stay double precision. Dev DB rebuilt instead of ALTERed (D40)."
+    evidence: "0006_crm_sales_core.py _f() = sa.Float; phase3a-step3-verify-all.txt"
+  - date: "2026-11-30"
+    id: D37
+    decision: "Contract ruling 2. Harness, same commit as D36: captures may declare additive keys, so a named key may be added without failing the compare. Declare the null additive keys now instead of at step 6, so the gate goes green and any new difference during steps 4 and 5 shows up."
+    trigger: "3a step-3 verify -All: contracts FAIL on D24 null additive keys"
+    status: "implemented 2026-11-30 (uncommitted): capture `additive` {path: shape}; compare suppresses a declared + only while the shape matches; `declare` mode; record drops absorbed declarations. Declared null: accounts_list 17, commission_plans_list 21, contacts_list 4, deals_list 15, opportunities_list 5. Harness-commit file set: scripts/capture_contracts.py + those 5 captures."
+    evidence: "phase3a-step3-verify-all.txt"
+  - date: "2026-11-30"
+    id: D38
+    decision: "Contract ruling 3. Responses never fabricate values. Where a key was not stored, emit null; never fill it with a model default. Fix partner_active_deals_count, partner_status, partner_total_revenue and probability. Show the writer that stores each one; if no writer stores it, it stays null."
+    trigger: "3a step-3 verify -All: accounts_list + partner_active_deals_count (int), partner_status (str), partner_total_revenue (float); contacts_list + probability (int)"
+    status: "implemented 2026-11-30 (uncommitted). Writers: partner_status = AccountUpdate (routes/crm.py update_account, non-None fields) + scripts/tag_partner_accounts.py:75; partner_active_deals_count = scripts/tag_partner_accounts.py:73 only; partner_total_revenue = scripts/tag_partner_accounts.py:74 only; no seeder stores any of them. Account model fields Optional = None; 0006 columns nullable, no default. probability: contacts only, see D39."
+    evidence: "phase3a-step3-verify-all.txt"
+  - date: "2026-11-30"
+    id: D39
+    decision: "Contract ruling 4. Show writer evidence for probability and zoho_deal_id on contacts. If no contact writer stores them, remove them from the contact model."
+    trigger: "3a step-3 verify -All: contacts_list + probability (int), + zoho_deal_id (null)"
+    status: "implemented 2026-11-30 (uncommitted). No contact writer stores probability or zoho_deal_id: routes/contacts.py create (explicit doc, contacts.py:210) and update (ContactUpdate), seeds/seed_contacts.py, seeds/seed_test_contacts.py (0 hits). Both were deal fields on the Mongo-era Contact model. Removed from models.Contact, ContactRow and 0006."
+    evidence: "phase3a-step3-verify-all.txt"
+  - date: "2026-11-30"
+    id: D40
+    decision: "Apply ruling 4 (D39) to assigned_agent_id and description on contacts as well. No contact writer stores them, so remove them from the contact model, the table definition and 0006. Dev database: do not ALTER; downgrade to 0005, upgrade to head, then re-run seed_all.py so dev matches the migration exactly."
+    trigger: "D39 report: contacts assigned_agent_id and description have no contact writer (declared null under D37 meanwhile)"
+    status: "implemented 2026-11-30 (uncommitted): assigned_agent_id + description removed from models.Contact, ContactRow, 0006; their D37 declarations removed from contacts_list. Dev DB: alembic downgrade 0005 -> upgrade head, python -m seeds.seed_all (99 docs; accounts 5 with partner_* null). verify -All PASS (phase3a-d40-verify-all.txt). Note: default_resource_types now 0 rows in dev (its startup seeder is not part of seed_all; was 12)."
+    evidence: "phase3a-writer-keys.json contacts: routes/contacts.py:210 (create) and :345 (update) store neither key; seeds/seed_contacts.py, seeds/seed_test_contacts.py: 0 hits"
+  - date: "2026-12-01"
+    id: D41
+    decision: "R-4.1, amends D26: make deals.account_id nullable and store NULL instead of an empty string for a Zoho deal with no account. Keep the foreign key and its cascade for deals that do have an account. Confirm deal list and detail queries use a left join to accounts so these deals still appear. Declare the change from empty string to null at step 6."
+    trigger: "phase3a-step4-notes.md R-4.1: zoho_service.sync_deals_from_zoho stores account_id '' which violates the D26 FK (NOT NULL + FK)"
+    status: "implemented 2026-12-01 (uncommitted): 0006 + DealRow + models.Deal account_id nullable, FK + CASCADE kept; zoho_service stores None. list_deals/get_deal read deals only (no join), so NULL-account deals list; contracts routes look accounts up separately. Dev DB rebuilt as D40 (downgrade 0005, upgrade head, seed_all). Tests: test_crm_deals_pg.py (null stored + listed, cascade, FK rejects unknown)."
+    evidence: "services/zoho_service.py sync_deals_from_zoho; 0006_crm_sales_core.py deals.account_id"
+  - date: "2026-12-01"
+    id: D42
+    decision: "Step 5 tests: port the 59 failing tests to the Postgres fixture by overriding get_session through the app dependency overrides, not by mocking a session. Check the two missing-file failures against dev; if they fail on dev too, record them as pre-existing and leave them. Run the full non-Postgres suite and report any failure that does not also fail on dev."
+    trigger: "phase3a-step4-notes.md 'For step 5': 59 Mongo-mock tests fail with 'Depends' object has no attribute 'execute'; 2 fail on files absent in the container"
+    status: "implemented 2026-12-01 (uncommitted): 59 tests ported via conftest pg_app_client (dependency_overrides[get_session] -> pg_session), all pass. Missing-file pair fails on dev too -> pre-existing, left. Full non-PG suite vs dev: see phase3a-step5-notes.md (20 tests in 3 files fail only on the working tree, all 3a-caused, reported not fixed)."
+    evidence: "phase3a-step4-notes.md"
+  - date: "2026-12-01"
+    id: D43
+    decision: "Approved as declared behaviour changes for step 6: (a) a soft-deleted opportunity no longer moves stage on proposal client-sent; (b) finance_referral_mrr commit looks up the deal's commission plan directly (get_plan_for_deal)."
+    trigger: "phase3a-step4-notes.md judgement calls 2 and 5"
+    status: "approved; listed in phase_3a.behaviour_changes_to_declare_at_step_6"
+    evidence: "routes/proposals.py mark_proposal_client_sent; routes/finance_referral_mrr.py commit_commissions"
+  - date: "2026-12-01"
+    id: D44
+    decision: "Uncaptured endpoints (contracts closed-won-deals / deal-pipeline / detail deals[], /finance/commissions, financials commissions routes, admin partner-applications): declare their extra null keys and +00:00 timestamp format at step 6, and record captures for them now so later phases catch regressions."
+    trigger: "phase3a-step4-notes.md judgement call 4"
+    status: "captures recorded 2026-12-01 (GET only): contracts_closed_won_deals, contracts_deal_pipeline, contract_detail, finance_commissions_list, finance_commissions_overview, commissions_list, commissions_summary, commissions_report, commission_detail, partner_applications_list. Mutating routes not captured (compare would replay them). Gaps: no dev contract has deal_ids (contract_detail has no deals key; deal_pipeline assigned.items empty); partner_applications empty in dev."
+    evidence: "phase3a-step4-notes.md"
+  - date: "2026-12-01"
+    id: D45
+    decision: "services/ai/schema.py: skip every collection in the migrated registry so the AI never sees dead Mongo copies. Describing the Postgres tables to the AI is Phase 8 work."
+    trigger: "phase3a-step4-notes.md adjacent item: schema.discover samples every Mongo collection"
+    status: "implemented 2026-12-01 (uncommitted): discover() skips migrated_in(name); pinned by tests/test_crm_3a_pins.py"
+    evidence: "services/ai/schema.py discover (list_collection_names)"
+  - date: "2026-12-01"
+    id: D46
+    decision: "approve_partner: confirm whether the second create_user raises on Postgres. If it does, fix it in its own commit with a test, separate from 3a."
+    trigger: "phase3a-step4-notes.md adjacent item: routes/admin.py approve_partner calls UserRepository.create_user twice with the same user_id"
+    status: "confirmed 2026-12-01: second create_user raises IntegrityError (users_pkey) -> 500 on every approval. Fixed (uncommitted, separate hunk in routes/admin.py approve_partner: duplicate call removed) + tests/test_admin_approve_partner_pg.py. Not committed: the operator commits it separately."
+    evidence: "routes/admin.py approve_partner"
+  - date: "2026-12-01"
+    id: D47
+    decision: "audit_list: declare event_type, outcome and severity optional in the capture. Absent is allowed, but a present value must keep its type."
+    trigger: "phase3a-step5-notes.md R-5.1: verify contracts FAIL audit_list (items[].event_type/outcome/severity 'removed'; login rows never store them and filled page 1)"
+    status: "implemented 2026-12-01 (uncommitted, harness): capture_contracts.py gains `optional` (compare skips the removal line for a declared path; a present value is still shape-compared; an unresolvable declaration fails; record keeps it; `declare --optional`). audit_list.json optional: items[].event_type, items[].outcome, items[].severity. Harness-commit file set: scripts/capture_contracts.py + contracts/captures/audit_list.json."
+    evidence: "dev audit_logs: 61 rows, 1 with event_type (row 58), page size 50"
+  - date: "2026-12-01"
+    id: D48
+    decision: "Capture gaps: create a contract with deal_ids and a partner application through the API, then re-record only contract_detail, contracts_deal_pipeline and partner_applications_list."
+    trigger: "phase3a-step5-notes.md R-5.2: no dev contract has deal_ids; dev has 0 partner applications"
+    status: "implemented 2026-12-01: POST /api/contracts -> contract_95d1f9c78585 (acc_test_001, deal_ids [deal_test_001], status active); POST /api/partners/apply -> app_a84305b064d3 (synthetic, d48.partner@aegisaxiom-capture.com; the .test TLD is rejected by EmailStr). Re-recorded contract_detail (path now /api/contracts/contract_95d1f9c78585), contracts_deal_pipeline (path now /api/contracts/deal-pipeline: with test_only=true the contract is excluded because create does not store is_test_data), partner_applications_list."
+    evidence: "contract_detail has no deals key; contracts_deal_pipeline assigned.items empty; partner_applications_list empty"
+  - date: "2026-12-01"
+    id: D49
+    decision: "Port the 20 working-tree-only failures the same way as the 59 (D42)."
+    trigger: "phase3a-step5-notes.md R-5.3: test_opportunity_close_date x9, TestContactsRBAC x8, TestContractRBACFix x2, test_commissions_plans_accessible x1"
+    status: "implemented 2026-12-01 (uncommitted): 20 ported + 1 more of the same class (TestContractRBACFix::test_no_perm_user_sees_nothing, TestClient on a PG route, order-dependent). test_sales_ops_cutover stage-filter ports drop their global database._db swap (it reset test_field_services_branch's module mock)."
+    evidence: "phase3a-step5-notes.md"
+  - date: "2026-12-01"
+    id: D50
+    decision: "Add the D48 rows to seed_all.py so a dev rebuild reproduces them: the contract linked to deal_test_001 and the partner application. Rebuild the dev database, re-run seed_all.py and confirm the captures still pass."
+    trigger: "phase3a-step6-notes.md: contract_detail and contracts_deal_pipeline depend on D48 rows that exist only in the current dev data"
+    status: "implemented 2026-12-01 (uncommitted): seeds/seed_all.py build_capture_contract (Mongo, fixed id, exact API key set, no is_test_data) + build_capture_partner_application (PartnerApplicationsRepository); clean() removes both by id (new PartnerApplicationsRepository.delete_application). Dev rebuilt (downgrade 0005, upgrade head, seed_all: 101 docs); second seed_all run idempotent. verify -All PASS incl. contracts 28/28 (phase3a-step7-verify-all.txt)."
+    evidence: "contract_95d1f9c78585 (Mongo contracts), app_a84305b064d3 (partner_applications)"
+  - date: "2026-12-01"
+    id: D51
+    decision: "Record contract creation ignoring is_test_data as a known defect owned by Phase 4."
+    trigger: "D48: POST /api/contracts with is_test_data=true stored no is_test_data key"
+    status: "approved; recorded in phase_3a.known_defects (KD4)"
+    evidence: "routes/contracts.py create_contract (doc built without is_test_data)"
+  - date: "2026-12-01"
+    id: D52
+    decision: "Record the 7 test_policy_target_discovery.py tests that still mock Mongo for policies as a 2b test debt item."
+    trigger: "phase3a-step6-notes.md: results depend on what DATABASE_URL points at; identical on dev and the working tree against the same DB"
+    status: "approved; recorded in phase_3a.test_debt (TD1)"
+    evidence: "tests/test_policy_target_discovery.py (mock db.policies; services/policy_engine reads Postgres since 2b)"
+handoff: >-
+  Census 3a = STOP, ruled by D24-D30. Operator commits the inputs; then 3a step 2
+  (migration + ORM models + repositories) begins. Plans-folder tracking (D21)
+  waits on the operator's redaction of repo-audit.md:526.

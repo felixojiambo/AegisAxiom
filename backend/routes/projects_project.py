@@ -27,6 +27,7 @@ from database import get_db
 from db.session import get_session
 from middleware.ai_authz import require_ai_permission
 from middleware.tenant_scoping import get_current_tenant_id
+from repositories.opportunities import OpportunitiesRepository
 from repositories.users import UserRepository
 from models import gen_id
 from pymongo import ReturnDocument
@@ -274,7 +275,7 @@ def _can_edit_project(current_user: Any, project: Optional[Dict[str, Any]]) -> b
     return _user_is_project_pm(current_user, project)
 
 
-async def _refuse_if_referenced(db: Any, project_id: str, tenant_id: str) -> None:
+async def _refuse_if_referenced(db: Any, pg: AsyncSession, project_id: str, tenant_id: str) -> None:
     """Project DELETE incoming-FK guard. Raises 409 if any cross-module
     document still references this project_id. Per the Wave 4 audit, the
     cross-module collections that carry `project_id` (or `project_ids`)
@@ -289,11 +290,13 @@ async def _refuse_if_referenced(db: Any, project_id: str, tenant_id: str) -> Non
     checks = [
         ("time_entries", {"project_id": project_id, "tenant_id": tenant_id}),
         ("contracts", {"project_ids": project_id, "tenant_id": tenant_id}),
-        ("opportunities", {"project_id": project_id, "tenant_id": tenant_id}),
         ("ap_bills", {"project_id": project_id, "tenant_id": tenant_id}),
         ("field_services", {"project_id": project_id, "tenant_id": tenant_id}),
     ]
     blockers: List[str] = []
+    # opportunities is on Postgres (Phase 3a, census D-5, D33(4)): its repository.
+    if await OpportunitiesRepository(pg).count_referencing_project(project_id, tenant_id) > 0:
+        blockers.append("opportunities")
     for coll_name, filt in checks:
         try:
             cnt = await db[coll_name].count_documents(filt, limit=1)
@@ -894,6 +897,7 @@ async def delete_project(
     request: Request,
     current_user=Depends(get_current_user),
     tenant_id: str = Depends(get_current_tenant_id),
+    pg: AsyncSession = Depends(get_session),
 ):
     if not has_perm(current_user, "projects.project.delete"):
         raise HTTPException(status_code=403, detail="Permission denied")
@@ -908,7 +912,7 @@ async def delete_project(
     # Wave 4 / A4: refuse delete if cross-module documents still reference
     # this project_id. Audit identified time_entries, contracts (project_ids
     # array), opportunities, ap_bills, and field_services as the FK holders.
-    await _refuse_if_referenced(db, project_id, tenant_id)
+    await _refuse_if_referenced(db, pg, project_id, tenant_id)
 
     # Cascade collection: gather wave/thread ids first so we can prune
     # threads + blocker_tickets that key off them. Phase 1E.3c — every

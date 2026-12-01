@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
 from db.session import get_session
+from repositories.accounts import AccountsRepository
 from repositories.users import UserRepository
 from repositories.auth import AuthRepository
 from auth_helper import get_current_user, has_perm
@@ -200,28 +201,28 @@ async def get_agent_dashboard(
         target_role  = target.role
         target_email = target.email
         target_account_id = target.account_id
-        acc = await db.accounts.find_one({"account_id": target.account_id}, {"_id": 0, "zoho_account_id": 1, "name": 1}) if target.account_id else None
-        target_zoho_id = acc.get("zoho_account_id") if acc else None
+        acc = await AccountsRepository(pg).get_account(target.account_id) if target.account_id else None
+        target_zoho_id = acc.zoho_account_id if acc else None
         view_label = f"{target.name} ({target.role})"
 
     elif view_account_id:
         # Admin viewing by Account — show agent-context data for that account
-        acc = await db.accounts.find_one({"account_id": view_account_id}, {"_id": 0, "zoho_account_id": 1, "name": 1})
+        acc = await AccountsRepository(pg).get_account(view_account_id)
         if not acc:
             raise HTTPException(status_code=404, detail="Account not found")
         target_role   = "agent"
         target_email  = ""
         target_account_id   = view_account_id
-        target_zoho_id      = acc.get("zoho_account_id")
-        view_label = acc.get("name", view_account_id)
+        target_zoho_id      = acc.zoho_account_id
+        view_label = acc.name if acc.name is not None else view_account_id
 
     else:
         # Current user's own dashboard
         target_role   = current_user.role
         target_email  = current_user.email
         target_account_id   = current_user.account_id
-        acc = await db.accounts.find_one({"account_id": current_user.account_id}, {"_id": 0, "zoho_account_id": 1}) if current_user.account_id else None
-        target_zoho_id = acc.get("zoho_account_id") if acc else None
+        acc = await AccountsRepository(pg).get_account(current_user.account_id) if current_user.account_id else None
+        target_zoho_id = acc.zoho_account_id if acc else None
         view_label = None
 
     allowed_roles = {"agent", "sales_rep", "director", "admin", "finance"}
@@ -271,16 +272,11 @@ async def get_agent_dashboard(
 
 
 @router.get("/agent-dashboard/accounts-list")
-async def get_dashboard_accounts(current_user=Depends(get_current_user)):
+async def get_dashboard_accounts(current_user=Depends(get_current_user), pg: AsyncSession = Depends(get_session)):
     """Admin/Director: list of accounts (for the 'View As Account' filter dropdown)."""
     if not has_perm(current_user, "users.view"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    db = get_db()
-    accounts = await db.accounts.find(
-        {},
-        {"_id": 0, "account_id": 1, "name": 1, "account_type": 1}
-    ).sort("name", 1).to_list(2000)
-    return accounts
+    return await AccountsRepository(pg).list_accounts_with_type(limit=2000)
 
 
 @router.get("/agent-dashboard/users-list")

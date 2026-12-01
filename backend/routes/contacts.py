@@ -7,15 +7,17 @@ from fastapi import APIRouter, HTTPException, Depends
 from datetime import datetime, timezone
 import uuid
 import logging
-import re
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from database import get_db
 from db.session import get_session
+from repositories.accounts import AccountsRepository
+from repositories.contacts import ContactsRepository
+from repositories.opportunities import OpportunitiesRepository
 from repositories.users import UserRepository
-from models import Contact, ContactCreate, ContactUpdate
+from models import ContactCreate, ContactUpdate
 from auth_helper import get_current_user, has_perm
+from services.api_time import api_doc
 from seeds.seed_tenants import SIMPLIMETA_ROOT_TENANT_ID
 from services.event_bus import emit_event
 from services.field_registry import register_fields, register_module_events, register_module_config
@@ -43,19 +45,15 @@ register_fields("contacts", "contact", [
 router = APIRouter()
 
 
-async def can_edit_contact(current_user, contact: dict) -> bool:
+async def can_edit_contact(current_user, contact: dict, pg: AsyncSession) -> bool:
     """Check if user can edit a contact (must own the parent account for edit.own)."""
     if has_perm(current_user, "contacts.edit.all"):
         return True
     if has_perm(current_user, "contacts.edit.own"):
-        db = get_db()
-        account = await db.accounts.find_one(
-            {"account_id": contact.get("account_id")},
-            {"_id": 0, "assigned_sales_rep_id": 1, "assigned_agent_id": 1}
-        )
+        account = await AccountsRepository(pg).get_account(contact.get("account_id"))
         if account and (
-            account.get("assigned_sales_rep_id") == current_user.user_id
-            or account.get("assigned_agent_id") == current_user.user_id
+            account.assigned_sales_rep_id == current_user.user_id
+            or account.assigned_agent_id == current_user.user_id
         ):
             return True
     return False
@@ -75,46 +73,23 @@ async def get_contacts(
     pg: AsyncSession = Depends(get_session)
 ):
     """Get all contacts with optional filters."""
-    db = get_db()
-    
-    # Build base filter
-    base_filter = {}
-    
     # RBAC: Users with view.own can only see contacts for accounts they own
+    # (assigned_sales_rep_id). None = view.all.
+    account_ids = None
     if not has_perm(current_user, "contacts.view.all"):
         if has_perm(current_user, "contacts.view.own"):
-            # Get accounts owned by user
-            user_accounts = await db.accounts.find(
-                {"assigned_sales_rep_id": current_user.user_id},
-                {"_id": 0, "account_id": 1}
-            ).to_list(5000)
-            account_ids = [acc["account_id"] for acc in user_accounts]
-            base_filter["account_id"] = {"$in": account_ids}
+            account_ids = await AccountsRepository(pg).list_account_ids_for_rep(current_user.user_id)
         else:
             raise HTTPException(status_code=403, detail="Insufficient permissions")
-    
-    # Apply filters
-    if account_id:
-        base_filter["account_id"] = account_id
-    if is_active is not None:
-        base_filter["is_active"] = is_active
-    # Test data filter: default shows real data only, toggle shows test data only
-    base_filter["is_test_data"] = True if test_only else {"$ne": True}
 
-    # Search by name, email, title
-    if search:
-        safe_search = re.escape(search)
-        base_filter["$or"] = [
-            {"first_name": {"$regex": safe_search, "$options": "i"}},
-            {"last_name": {"$regex": safe_search, "$options": "i"}},
-            {"name": {"$regex": safe_search, "$options": "i"}},
-            {"email": {"$regex": safe_search, "$options": "i"}},
-            {"title": {"$regex": safe_search, "$options": "i"}}
-        ]
-    
+    # An explicit account_id replaces the scope filter, as the Mongo dict
+    # assignment did. Test data: default real only, toggle = test only.
+    # Search: case-insensitive substring on first/last name, name, email, title.
     capped = min(limit, 5000)
-    docs = await db.contacts.find(base_filter, {"_id": 0}).sort("last_name", 1).skip(skip).limit(capped).to_list(capped)
-    total = await db.contacts.count_documents(base_filter)
+    contacts, total = await ContactsRepository(pg).list_contacts(
+        account_ids=account_ids, account_id=account_id or None, is_active=is_active,
+        test_only=test_only, search=search or None, skip=skip, limit=capped)
+    docs = [api_doc(c) for c in contacts]
 
     # Enrich contacts with sales rep names if missing
     rep_ids = set()
@@ -138,19 +113,17 @@ async def create_contact(data: ContactCreate, current_user=Depends(get_current_u
     if not has_perm(current_user, "contacts.create"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
 
-    db = get_db()
-    
+    repo = ContactsRepository(pg)
+
     # Validate account exists
-    account = await db.accounts.find_one({"account_id": data.account_id}, {"_id": 0})
-    if not account:
+    account_m = await AccountsRepository(pg).get_account(data.account_id)
+    if not account_m:
         raise HTTPException(status_code=404, detail="Account not found")
-    
+    account = account_m.model_dump()
+
     # Check if email already exists for this account (if email provided)
     if data.email:
-        existing = await db.contacts.find_one({
-            "account_id": data.account_id,
-            "email": data.email
-        }, {"_id": 0})
+        existing = await repo.find_contact_by_email(data.account_id, data.email)
         if existing:
             raise HTTPException(
                 status_code=400,
@@ -200,19 +173,14 @@ async def create_contact(data: ContactCreate, current_user=Depends(get_current_u
         if rep_user:
             doc["assigned_sales_rep_name"] = rep_user.name
     
-    # If this is set as primary, unset any existing primary contact for this account
-    if data.is_primary:
-        await db.contacts.update_many(
-            {"account_id": data.account_id, "is_primary": True},
-            {"$set": {"is_primary": False, "updated_at": now}}
-        )
-    
-    await db.contacts.insert_one(doc)
-    doc.pop("_id", None)
+    # If this is set as primary, the repository unsets any existing primary
+    # contact for this account in the same transaction (§A6.2).
+    contact = await repo.create_contact(doc)
     logger.info(f"Contact created: {contact_id} ({full_name}) for account {data.account_id}")
-    await emit_event("contacts", "created", record=doc, user_id=current_user.user_id, user_email=current_user.email)
+    await emit_event("contacts", "created", record=contact.model_dump(), user_id=current_user.user_id, user_email=current_user.email)
 
-    return Contact(**doc)
+    # D33: the stored-model response now carries every Contact key (declared at step 6).
+    return api_doc(contact)
 
 
 @router.get("/contacts/sales-reps")
@@ -231,28 +199,24 @@ async def get_sales_reps_for_contacts(current_user=Depends(get_current_user),
 
 
 @router.get("/contacts/{contact_id}")
-async def get_contact(contact_id: str, current_user=Depends(get_current_user)):
+async def get_contact(contact_id: str, current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     """Get a single contact by ID."""
-    db = get_db()
-    
-    contact = await db.contacts.find_one({"contact_id": contact_id}, {"_id": 0})
+    contact = await ContactsRepository(pg).get_contact(contact_id)
     if not contact:
         raise HTTPException(status_code=404, detail="Contact not found")
-    
+
     # RBAC check
     if not has_perm(current_user, "contacts.view.all"):
         if has_perm(current_user, "contacts.view.own"):
             # Check if user owns the account
-            account = await db.accounts.find_one(
-                {"account_id": contact["account_id"]},
-                {"_id": 0, "assigned_sales_rep_id": 1}
-            )
-            if not account or account.get("assigned_sales_rep_id") != current_user.user_id:
+            account = await AccountsRepository(pg).get_account(contact.account_id)
+            if not account or account.assigned_sales_rep_id != current_user.user_id:
                 raise HTTPException(status_code=403, detail="You can only view contacts for your own accounts")
         else:
             raise HTTPException(status_code=403, detail="Insufficient permissions")
-    
-    return contact
+
+    return api_doc(contact)
 
 
 @router.put("/contacts/{contact_id}")
@@ -263,14 +227,15 @@ async def update_contact(
     pg: AsyncSession = Depends(get_session)
 ):
     """Update a contact."""
-    db = get_db()
-    
-    contact = await db.contacts.find_one({"contact_id": contact_id}, {"_id": 0})
-    if not contact:
+    repo = ContactsRepository(pg)
+
+    contact_m = await repo.get_contact(contact_id)
+    if not contact_m:
         raise HTTPException(status_code=404, detail="Contact not found")
-    
+    contact = contact_m.model_dump()
+
     # Check edit permissions
-    if not await can_edit_contact(current_user, contact):
+    if not await can_edit_contact(current_user, contact, pg):
         raise HTTPException(status_code=403, detail="Insufficient permissions to edit this contact")
     
     # Build update document
@@ -290,11 +255,8 @@ async def update_contact(
     if data.email is not None:
         # Check for duplicate email in same account
         if data.email:
-            existing = await db.contacts.find_one({
-                "account_id": contact["account_id"],
-                "email": data.email,
-                "contact_id": {"$ne": contact_id}
-            }, {"_id": 0})
+            existing = await repo.find_contact_by_email(
+                contact["account_id"], data.email, exclude_contact_id=contact_id)
             if existing:
                 raise HTTPException(
                     status_code=400,
@@ -330,53 +292,47 @@ async def update_contact(
             rep_user = await UserRepository(pg).get_user_by_id(data.assigned_sales_rep_id)
             update_data["assigned_sales_rep_name"] = rep_user.name if rep_user else None
 
-    # Handle primary contact flag
+    # Handle primary contact flag: setting it unsets any other primary contact
+    # of this account in the same transaction (repository, §A6.2).
     if data.is_primary is not None:
-        if data.is_primary:
-            # Unset any existing primary contact for this account
-            await db.contacts.update_many(
-                {"account_id": contact["account_id"], "is_primary": True},
-                {"$set": {"is_primary": False, "updated_at": datetime.now(timezone.utc)}}
-            )
         update_data["is_primary"] = data.is_primary
-    
+
     update_data["updated_at"] = datetime.now(timezone.utc)
-    
-    await db.contacts.update_one(
-        {"contact_id": contact_id},
-        {"$set": update_data}
-    )
-    
+
+    updated = await repo.update_contact(contact_id, update_data)
+
     logger.info(f"Contact updated: {contact_id} by {current_user.email}")
 
-    updated_contact = await db.contacts.find_one({"contact_id": contact_id}, {"_id": 0})
-    await emit_event("contacts", "updated", record=updated_contact, old_record=contact, user_id=current_user.user_id, user_email=current_user.email)
-    return updated_contact
+    await emit_event("contacts", "updated", record=updated.model_dump() if updated else None, old_record=contact, user_id=current_user.user_id, user_email=current_user.email)
+    return api_doc(updated) if updated else None
 
 
 @router.delete("/contacts/{contact_id}")
-async def delete_contact(contact_id: str, current_user=Depends(get_current_user)):
+async def delete_contact(contact_id: str, current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     """Delete a contact."""
-    db = get_db()
-    
-    contact = await db.contacts.find_one({"contact_id": contact_id}, {"_id": 0})
-    if not contact:
+    repo = ContactsRepository(pg)
+
+    contact_m = await repo.get_contact(contact_id)
+    if not contact_m:
         raise HTTPException(status_code=404, detail="Contact not found")
-    
+    contact = contact_m.model_dump()
+
     # Check permissions
-    if not await can_edit_contact(current_user, contact):
+    if not await can_edit_contact(current_user, contact, pg):
         raise HTTPException(status_code=403, detail="Insufficient permissions to delete this contact")
-    
-    # Check if contact is linked to any opportunities
-    opp_count = await db.opportunities.count_documents({"contact_id": contact_id})
+
+    # Check if contact is linked to any opportunities (soft-deleted ones count,
+    # as the Mongo count had no soft-delete filter).
+    opp_count = await OpportunitiesRepository(pg).count_for_contact(contact_id, include_deleted=True)
     if opp_count > 0:
         raise HTTPException(
             status_code=400,
             detail=f"Cannot delete contact. It is linked to {opp_count} opportunity(ies). Please update or delete those first."
         )
-    
-    await db.contacts.delete_one({"contact_id": contact_id})
-    
+
+    await repo.delete_contact(contact_id)
+
     logger.info(f"Contact deleted: {contact_id} by {current_user.email}")
     await emit_event("contacts", "deleted", record=contact, user_id=current_user.user_id, user_email=current_user.email)
 
@@ -400,12 +356,11 @@ async def create_user_from_contact(
     if not has_perm(current_user, "users.manage"):
         raise HTTPException(status_code=403, detail="Only admins can create user accounts")
 
-    db = get_db()
-    
-    contact = await db.contacts.find_one({"contact_id": contact_id}, {"_id": 0})
-    if not contact:
+    contact_m = await ContactsRepository(pg).get_contact(contact_id)
+    if not contact_m:
         raise HTTPException(status_code=404, detail="Contact not found")
-    
+    contact = contact_m.model_dump()
+
     # Check if contact already has a user
     if contact.get("linked_user_id"):
         raise HTTPException(status_code=400, detail="Contact already has a user account")
@@ -450,11 +405,8 @@ async def create_user_from_contact(
 
     await UserRepository(pg).create_user(user_doc)
 
-    # Link user to contact
-    await db.contacts.update_one(
-        {"contact_id": contact_id},
-        {"$set": {"linked_user_id": user_id, "updated_at": now}}
-    )
+    # Link user to contact (same request transaction as the user insert).
+    await ContactsRepository(pg).set_linked_user(contact_id, user_id)
     
     logger.info(f"User created from contact: {contact_id} -> {user_id} by {current_user.email}")
     
@@ -469,33 +421,10 @@ async def create_user_from_contact(
 # ---- STATISTICS ----
 
 @router.get("/contacts/stats/by-account")
-async def get_contacts_by_account(current_user=Depends(get_current_user)):
-    """Get count of contacts grouped by account."""
+async def get_contacts_by_account(current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
+    """Get count of contacts grouped by account (was a Mongo $group; census §3)."""
     if not has_perm(current_user, "contacts.view.all"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    
-    db = get_db()
-    
-    # Aggregate contacts by account
-    pipeline = [
-        {"$group": {
-            "_id": "$account_id",
-            "account_name": {"$first": "$account_name"},
-            "count": {"$sum": 1}
-        }},
-        {"$sort": {"count": -1}},
-        {"$limit": 50}
-    ]
-    
-    results = await db.contacts.aggregate(pipeline).to_list(50)
-    
-    return {
-        "accounts": [
-            {
-                "account_id": r["_id"],
-                "account_name": r["account_name"],
-                "contact_count": r["count"]
-            }
-            for r in results
-        ]
-    }
+
+    return {"accounts": await ContactsRepository(pg).count_contacts_by_account(limit=50)}

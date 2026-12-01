@@ -110,3 +110,129 @@ async def pg_session(pg_migrated_url):
             await trans.rollback()
         await conn.close()
         await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def pg_app_client(pg_session):
+    """Factory for an HTTP client over a FastAPI app bound to ``pg_session`` (D42).
+
+    Route tests reach Postgres the way production does: through the
+    ``get_session`` dependency, overridden in ``app.dependency_overrides`` to
+    yield the test's ``pg_session``. Nothing about the session is mocked, so
+    the request runs real SQL inside the test's rolled-back transaction and
+    the test can seed and inspect rows through the same session.
+
+        client = await pg_app_client([(router, "/api/sales-ops")], user=user)
+        resp = await client.post("/api/sales-ops/...", json={...})
+
+    ``user`` overrides ``get_current_user``. ``overrides`` adds any further
+    ``{dependency: callable}`` pairs. Mongo collections that are not migrated
+    stay on whatever ``get_db`` the test patches.
+    """
+    import httpx
+    from fastapi import FastAPI
+
+    from auth_helper import get_current_user
+    from db.session import get_session
+
+    clients = []
+
+    async def _session():
+        # The test owns the transaction: no commit, no rollback here.
+        yield pg_session
+
+    async def make(routers, *, user=None, overrides=None):
+        app = FastAPI()
+        for router, prefix in routers:
+            app.include_router(router, prefix=prefix)
+        app.dependency_overrides[get_session] = _session
+        if user is not None:
+            app.dependency_overrides[get_current_user] = lambda: user
+        app.dependency_overrides.update(overrides or {})
+        client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test")
+        clients.append(client)
+        return client
+
+    try:
+        yield make
+    finally:
+        for client in clients:
+            await client.aclose()
+
+
+# ---------------------------------------------------------------------------
+# Route-test helpers for tests ported onto Postgres (Phase 3a step 5, D42).
+# Plain functions, imported with ``from conftest import ...``.
+# ---------------------------------------------------------------------------
+
+
+def _wire_body(body):
+    """A Pydantic body goes over the wire as the client would send it: only
+    the fields the test set, so PATCH semantics match the direct call."""
+    if body is None or isinstance(body, (dict, list)):
+        return body
+    return body.model_dump(mode="json", exclude_unset=True)
+
+
+async def request_route(make_client, routers, user, method, path, *,
+                        body=None, params=None, overrides=None):
+    """Send one request through a fresh app from ``pg_app_client``; return the response."""
+    client = await make_client(routers, user=user, overrides=overrides)
+    return await client.request(method, path, json=_wire_body(body), params=params)
+
+
+async def call_route(make_client, routers, user, method, path, *,
+                     body=None, params=None, overrides=None):
+    """Like ``request_route`` but returns the JSON body. A 4xx/5xx is raised as
+    ``HTTPException(status_code, detail)`` so assertions written against the
+    direct handler call still hold after the port."""
+    from fastapi import HTTPException
+
+    resp = await request_route(make_client, routers, user, method, path,
+                               body=body, params=params, overrides=overrides)
+    if resp.status_code >= 400:
+        try:
+            detail = resp.json().get("detail")
+        except ValueError:
+            detail = resp.text
+        raise HTTPException(status_code=resp.status_code, detail=detail)
+    return resp.json()
+
+
+async def seed_opportunity(pg_session, opportunity_id, **fields):
+    """Insert one opportunity row through the repository (the Mongo-era tests
+    stubbed ``db.opportunities.find_one``)."""
+    from datetime import datetime, timezone
+
+    from repositories.opportunities import OpportunitiesRepository
+
+    now = datetime.now(timezone.utc)
+    doc = {
+        "opportunity_id": opportunity_id,
+        "name": "Synth Opp",
+        "account_id": "acc_synth",
+        "opportunity_owner_id": "u_synth_owner",
+        "lines_of_business": [],
+        "created_at": now,
+        "updated_at": now,
+    }
+    doc.update(fields)
+    return await OpportunitiesRepository(pg_session).create_opportunity(doc)
+
+
+async def seed_opportunities_from_fake(pg_session, db):
+    """Copy every opportunity a Mongo-era fake ``db`` holds into Postgres.
+
+    Understands the fakes the route tests use: a collection object keeping
+    its documents in ``_docs`` or ``_rows``, or a ``find_one`` AsyncMock whose
+    ``return_value`` is the one document (None = no opportunity)."""
+    opps = getattr(db, "opportunities", None)
+    docs = getattr(opps, "_docs", None)
+    if docs is None:
+        docs = getattr(opps, "_rows", None)
+    if docs is None:
+        found = getattr(getattr(opps, "find_one", None), "return_value", None)
+        docs = [found] if isinstance(found, dict) else []
+    for doc in docs:
+        await seed_opportunity(pg_session, **doc)

@@ -1,0 +1,56 @@
+{
+  "domain": "postgres (3a)",
+  "name": "commissions_report",
+  "request": {
+    "auth": true,
+    "method": "GET",
+    "path": "/api/commissions/report"
+  },
+  "sample": {
+    "by_user": [
+      {
+        "approved": 0,
+        "count": 1,
+        "paid": 1,
+        "pending": 0,
+        "rejected": 0,
+        "total_owed": 9500.0,
+        "total_paid": 9500.0,
+        "total_potential": 9500.0,
+        "user_id": "user_test_salesrep",
+        "user_name": "Steve Rogers"
+      },
+      {
+        "approved": 0,
+        "count": 1,
+        "paid": 0,
+        "pending": 1,
+        "rejected": 0,
+        "total_owed": 4750.0,
+        "total_paid": 0.0,
+        "total_potential": 4750.0,
+        "user_id": "user_test_agent",
+        "user_name": "Natasha Romanoff"
+      }
+    ],
+    "total_records": 2
+  },
+  "shape": {
+    "by_user": [
+      {
+        "approved": "int",
+        "count": "int",
+        "paid": "int",
+        "pending": "int",
+        "rejected": "int",
+        "total_owed": "float",
+        "total_paid": "float",
+        "total_potential": "float",
+        "user_id": "str",
+        "user_name": "str"
+      }
+    ],
+    "total_records": "int"
+  },
+  "status": 200
+}

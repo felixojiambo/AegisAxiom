@@ -11,18 +11,26 @@ import uuid
 import logging
 import mimetypes
 import os
-import re
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from database import get_db
 from db.session import get_session
+from repositories.accounts import AccountsRepository
+from repositories.contacts import ContactsRepository
+from repositories.deals import DealsRepository
+from repositories.opportunities import OpportunitiesRepository
 from repositories.users import UserRepository
 from models import (
-    Opportunity, OpportunityCreate, OpportunityUpdate,
+    OpportunityCreate, OpportunityUpdate,
     OPPORTUNITY_STAGES
 )
 from auth_helper import get_current_user, has_perm
+from services.api_time import api_doc
+from services.crm_legacy_shims import (
+    contracts_legacy_write_insert,
+    opportunity_resource_assignments_legacy_read,
+    opportunity_sows_legacy_read,
+)
 from services.event_bus import emit_event
 from services.security_logger import log_security_event
 from services.field_registry import register_fields, register_module_events, register_module_config
@@ -52,24 +60,12 @@ register_fields("opportunities", "opportunity", [
 router = APIRouter()
 
 
-# Source-of-truth filter for "selectable partner" — partner-agency accounts OR
-# legacy is_partner=True, minus anything marked terminated. Used by the
-# Agent-of-Record dropdown and by the create/update validators so a terminated
-# partner can never be newly assigned. Read paths (opportunity detail, list)
-# are unaffected: the partner *name* is cached on the opportunity document at
-# assignment time, so historical records stay legible even after termination.
-# partnership_status is sparse on partner accounts today (most are null for
-# partners mid-onboarding); $exists:false keeps them selectable.
-_SELECTABLE_PARTNER_FILTER = {
-    "$and": [
-        {"$or": [{"account_type": "partner_agency"}, {"is_partner": True}]},
-        {"$or": [
-            {"partnership_status": {"$exists": False}},
-            {"partnership_status": None},
-            {"partnership_status": {"$ne": "terminated"}},
-        ]},
-    ]
-}
+# "Selectable partner" (partner-agency accounts OR legacy is_partner=True, minus
+# anything marked terminated) is AccountsRepository's selectable_partner_clause
+# (Phase 3a; was _SELECTABLE_PARTNER_FILTER). It is used by the Agent-of-Record
+# dropdown and by the create/update validators, so a terminated partner can never
+# be newly assigned. Read paths are unaffected: the partner *name* is cached on the
+# opportunity at assignment time.
 
 
 def can_edit_opportunity(current_user: dict, opportunity: dict) -> bool:
@@ -81,25 +77,9 @@ def can_edit_opportunity(current_user: dict, opportunity: dict) -> bool:
     return False
 
 
-def apply_soft_delete_filter(query: dict, include_deleted: bool = False) -> dict:
-    """Merge deleted_at: None into a MongoDB filter unless opting in.
-
-    Centralizes the soft-delete read filter. Every production read
-    of db.opportunities should route through this helper so we can't
-    accidentally leak soft-deleted records into user-facing surfaces.
-
-    Args:
-        query: base MongoDB filter dict
-        include_deleted: if True, returns query unchanged (for
-                         admin /trash and /restore endpoints)
-
-    Returns:
-        new dict with {"deleted_at": None} merged unless
-        include_deleted is True
-    """
-    if include_deleted:
-        return query
-    return {**query, "deleted_at": None}
+# Soft delete: every user-facing read goes through OpportunitiesRepository, which
+# applies ``deleted_at IS NULL`` unless ``include_deleted`` is passed (Phase 3a;
+# was apply_soft_delete_filter on the Mongo filter).
 
 
 # ---- CRUD OPERATIONS ----
@@ -120,10 +100,11 @@ async def get_opportunities(
     pg: AsyncSession = Depends(get_session)
 ):
     """Get all opportunities with optional filters."""
-    db = get_db()
-
-    # Build base filter
-    base_filter = {}
+    # Filter precedence is the Mongo dict's assignment order: View-As, then the
+    # view.own restriction, then the explicit owner_id / account_id params each
+    # overwrite the same key.
+    filt_owner: Optional[str] = None
+    filt_account: Optional[str] = None
 
     # "View As" logic — admin/director can impersonate another user's or account's view
     view_as_active = False
@@ -135,9 +116,9 @@ async def get_opportunities(
             target_user = await UserRepository(pg).get_user_by_id(view_as_user_id)
             if not target_user:
                 raise HTTPException(status_code=404, detail="View As user not found")
-            base_filter["opportunity_owner_id"] = view_as_user_id
+            filt_owner = view_as_user_id
         if view_as_account_id:
-            base_filter["account_id"] = view_as_account_id
+            filt_account = view_as_account_id
         view_as_active = True
         await log_security_event(
             event_type="view_as_used", severity="info",
@@ -154,48 +135,25 @@ async def get_opportunities(
     if not view_as_active:
         if not has_perm(current_user, "opportunities.view.all"):
             if has_perm(current_user, "opportunities.view.own"):
-                base_filter["opportunity_owner_id"] = current_user.user_id
+                filt_owner = current_user.user_id
             else:
                 raise HTTPException(status_code=403, detail="Insufficient permissions")
 
-    # Apply filters
-    if stage:
-        # Accept either a single stage value or a comma-separated list.
-        # The Sales Ops workspace needs to widen the view past the
-        # proposal_development stage so that SOW and proposal records
-        # remain reachable after the opportunity transitions to
-        # scoping_complete, proposal_sent, or further downstream
-        # stages. The single-value path stays backward compatible with
-        # every existing caller.
-        if "," in stage:
-            values = [s.strip() for s in stage.split(",") if s.strip()]
-            if values:
-                base_filter["stage"] = {"$in": values}
-        else:
-            base_filter["stage"] = stage
+    # Apply filters. ``stage`` accepts a single value or a comma-separated list
+    # (the Sales Ops workspace widens the view past proposal_development).
     if owner_id:
-        base_filter["opportunity_owner_id"] = owner_id
+        filt_owner = owner_id
     if account_id:
-        base_filter["account_id"] = account_id
-    if priority:
-        base_filter["priority"] = priority
-    # Test data filter: default shows real data only, toggle shows test data only
-    base_filter["is_test_data"] = True if test_only else {"$ne": True}
+        filt_account = account_id
 
-    # Search by name or account name
-    if search:
-        safe_search = re.escape(search)
-        base_filter["$or"] = [
-            {"name": {"$regex": safe_search, "$options": "i"}},
-            {"account_name": {"$regex": safe_search, "$options": "i"}},
-            {"description": {"$regex": safe_search, "$options": "i"}}
-        ]
-    
+    # Test data: default real only (IS NOT TRUE), toggle = test only.
+    # Search: case-insensitive substring on name / account_name / description.
     capped = min(limit, 1000)
-    docs = await db.opportunities.find(apply_soft_delete_filter(base_filter), {"_id": 0}).sort("created_at", -1).skip(skip).limit(capped).to_list(capped)
-    total = await db.opportunities.count_documents(apply_soft_delete_filter(base_filter))
-    
-    return {"items": docs, "total": total, "skip": skip, "limit": limit}
+    opps, total = await OpportunitiesRepository(pg).list_opportunities(
+        owner_id=filt_owner, account_id=filt_account, stage=stage or None, priority=priority or None,
+        test_only=True if test_only else False, search=search or None, skip=skip, limit=capped)
+
+    return {"items": [api_doc(o) for o in opps], "total": total, "skip": skip, "limit": limit}
 
 
 @router.post("/opportunities")
@@ -205,36 +163,31 @@ async def create_opportunity(data: OpportunityCreate, current_user=Depends(get_c
     if not has_perm(current_user, "opportunities.create"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
 
-    db = get_db()
-    
+    accounts = AccountsRepository(pg)
+
     # Validate account exists
-    account = await db.accounts.find_one({"account_id": data.account_id}, {"_id": 0})
-    if not account:
+    account_m = await accounts.get_account(data.account_id)
+    if not account_m:
         raise HTTPException(status_code=404, detail="Account not found")
-    
+    account = account_m.model_dump()
+
     # Validate contact exists and belongs to account (if provided)
     if data.contact_id:
-        contact = await db.contacts.find_one({
-            "contact_id": data.contact_id,
-            "account_id": data.account_id
-        }, {"_id": 0})
+        contact = await ContactsRepository(pg).get_contact_in_account(data.account_id, data.contact_id)
         if not contact:
             raise HTTPException(status_code=404, detail="Contact not found or does not belong to this account")
-        contact_name = contact.get("name")
+        contact_name = contact.name
     else:
         contact_name = None
-    
-    # Validate agent of record (partner) if provided. Uses the shared
-    # _SELECTABLE_PARTNER_FILTER so terminated partners can't be assigned.
+
+    # Validate agent of record (partner) if provided, with the shared
+    # selectable-partner rule so terminated partners can't be assigned.
     agent_name = None
     if data.agent_of_record_id:
-        partner = await db.accounts.find_one(
-            {"$and": [{"account_id": data.agent_of_record_id}, _SELECTABLE_PARTNER_FILTER]},
-            {"_id": 0},
-        )
+        partner = await accounts.get_selectable_partner(data.agent_of_record_id)
         if not partner:
             raise HTTPException(status_code=404, detail="Agent of Record (Partner) not found")
-        agent_name = partner.get("name")
+        agent_name = partner.name
     
     # Validate assigned sales ops if provided
     sales_ops_name = None
@@ -252,8 +205,9 @@ async def create_opportunity(data: OpportunityCreate, current_user=Depends(get_c
     now = datetime.now(timezone.utc)
 
     # Per-opportunity tracking number for Telarus deal-reg / sales-ops reference.
-    # Race-safe via the opportunity_counters collection (see services.opportunity_numbering).
-    tracking_number = await generate_opportunity_tracking_number()
+    # Race-safe per-year counter (D4; see services.opportunity_numbering), in this
+    # request's transaction: a failed insert rolls the allocation back too.
+    tracking_number = await generate_opportunity_tracking_number(pg)
 
     doc = {
         "opportunity_id": opportunity_id,
@@ -290,12 +244,12 @@ async def create_opportunity(data: OpportunityCreate, current_user=Depends(get_c
         "updated_at": now
     }
     
-    await db.opportunities.insert_one(doc)
-    doc.pop("_id", None)
+    opp = await OpportunitiesRepository(pg).create_opportunity(doc)
     logger.info(f"Opportunity created: {opportunity_id} by {current_user.email}")
-    await emit_event("opportunities", "created", record=doc, user_id=current_user.user_id, user_email=current_user.email)
+    await emit_event("opportunities", "created", record=opp.model_dump(), user_id=current_user.user_id, user_email=current_user.email)
 
-    return Opportunity(**doc)
+    # D33: the stored-model response now carries every Opportunity key (declared at step 6).
+    return api_doc(opp)
 
 
 @router.get("/opportunities/hierarchy")
@@ -305,30 +259,13 @@ async def get_opportunity_hierarchy(current_user=Depends(get_current_user),
     if not has_perm(current_user, "opportunities.view.all") and current_user.role not in ("admin", "director"):
         raise HTTPException(status_code=403, detail="Admin/Director only")
 
-    db = get_db()
+    opps = OpportunitiesRepository(pg)
 
-    # Get opportunity owners with counts
-    opp_pipeline = [
-        {"$match": apply_soft_delete_filter({})},
-        {"$group": {"_id": "$opportunity_owner_id", "count": {"$sum": 1}}},
-        {"$match": {"_id": {"$ne": None}}}
-    ]
-    opp_owners_raw = await db.opportunities.aggregate(opp_pipeline).to_list(100)
-
-    # Get deal owners with counts of related opportunities
-    deal_pipeline = [
-        {"$group": {"_id": "$deal_owner_id", "count": {"$sum": 1}}},
-        {"$match": {"_id": {"$ne": None}}}
-    ]
-    deal_owners_raw = await db.deals.aggregate(deal_pipeline).to_list(100)
-
-    # Get accounts with opportunity counts
-    acct_pipeline = [
-        {"$match": apply_soft_delete_filter({})},
-        {"$group": {"_id": "$account_id", "count": {"$sum": 1}}},
-        {"$match": {"_id": {"$ne": None}}}
-    ]
-    acct_owners_raw = await db.opportunities.aggregate(acct_pipeline).to_list(100)
+    # Owner / account counts over live opportunities, and deal-owner counts
+    # (were Mongo $group pipelines; census §3). NULL groups excluded, cap 100 each.
+    opp_owners_raw = await opps.count_by_owner(limit=100)
+    deal_owners_raw = await DealsRepository(pg).count_deals_by_owner(limit=100)
+    acct_owners_raw = await opps.count_by_account(limit=100)
 
     # Resolve user details
     all_user_ids = list(set(
@@ -346,10 +283,7 @@ async def get_opportunity_hierarchy(current_user=Depends(get_current_user),
     all_acct_ids = [a["_id"] for a in acct_owners_raw]
     accounts = {}
     if all_acct_ids:
-        acct_docs = await db.accounts.find(
-            {"account_id": {"$in": all_acct_ids}},
-            {"_id": 0, "account_id": 1, "name": 1}
-        ).to_list(200)
+        acct_docs = await AccountsRepository(pg).list_account_names(all_acct_ids, limit=200)
         accounts = {a["account_id"]: a for a in acct_docs}
 
     return {
@@ -379,15 +313,9 @@ async def get_opportunity_trash(
     if not has_perm(current_user, "opportunities.view.trash"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
 
-    db = get_db()
-    filt = {"deleted_at": {"$ne": None}}
     capped = min(limit, 500)
-
-    docs = await db.opportunities.find(
-        filt, {"_id": 0}
-    ).sort("deleted_at", -1).skip(skip).limit(capped).to_list(capped)
-
-    total = await db.opportunities.count_documents(filt)
+    deleted, total = await OpportunitiesRepository(pg).list_deleted_opportunities(skip=skip, limit=capped)
+    docs = [api_doc(o) for o in deleted]
 
     # Enrich with deleted_by user name
     user_ids = list(set(d.get("deleted_by") for d in docs if d.get("deleted_by")))
@@ -401,13 +329,13 @@ async def get_opportunity_trash(
 
 
 @router.get("/opportunities/{opportunity_id}")
-async def get_opportunity(opportunity_id: str, current_user=Depends(get_current_user)):
+async def get_opportunity(opportunity_id: str, current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     """Get a single opportunity by ID."""
-    db = get_db()
-    
-    opp = await db.opportunities.find_one(apply_soft_delete_filter({"opportunity_id": opportunity_id}), {"_id": 0})
-    if not opp:
+    opp_m = await OpportunitiesRepository(pg).get_opportunity(opportunity_id)
+    if not opp_m:
         raise HTTPException(status_code=404, detail="Opportunity not found")
+    opp = api_doc(opp_m)
     
     # RBAC check
     if not has_perm(current_user, "opportunities.view.all"):
@@ -428,11 +356,13 @@ async def update_opportunity(
     pg: AsyncSession = Depends(get_session)
 ):
     """Update an opportunity."""
-    db = get_db()
-    
-    opp = await db.opportunities.find_one(apply_soft_delete_filter({"opportunity_id": opportunity_id}), {"_id": 0})
-    if not opp:
+    repo = OpportunitiesRepository(pg)
+    accounts = AccountsRepository(pg)
+
+    opp_m = await repo.get_opportunity(opportunity_id)
+    if not opp_m:
         raise HTTPException(status_code=404, detail="Opportunity not found")
+    opp = opp_m.model_dump()
     
     # Check edit permissions
     if not can_edit_opportunity(current_user, opp):
@@ -455,24 +385,21 @@ async def update_opportunity(
     
     if data.account_id is not None:
         # Validate and fetch account name
-        account = await db.accounts.find_one({"account_id": data.account_id}, {"_id": 0})
+        account = await accounts.get_account(data.account_id)
         if not account:
             raise HTTPException(status_code=404, detail="Account not found")
         update_data["account_id"] = data.account_id
-        update_data["account_name"] = account.get("name")
+        update_data["account_name"] = account.name
     
     if data.contact_id is not None:
         # Validate contact belongs to the account
         account_id = data.account_id if data.account_id else opp.get("account_id")
         if data.contact_id:
-            contact = await db.contacts.find_one({
-                "contact_id": data.contact_id,
-                "account_id": account_id
-            }, {"_id": 0})
+            contact = await ContactsRepository(pg).get_contact_in_account(account_id, data.contact_id)
             if not contact:
                 raise HTTPException(status_code=404, detail="Contact not found or does not belong to this account")
             update_data["contact_id"] = data.contact_id
-            update_data["contact_name"] = contact.get("name")
+            update_data["contact_name"] = contact.name
         else:
             update_data["contact_id"] = None
             update_data["contact_name"] = None
@@ -480,14 +407,11 @@ async def update_opportunity(
     if data.agent_of_record_id is not None:
         if data.agent_of_record_id:
             # Same selectable-partner filter as create — terminated partners rejected.
-            partner = await db.accounts.find_one(
-                {"$and": [{"account_id": data.agent_of_record_id}, _SELECTABLE_PARTNER_FILTER]},
-                {"_id": 0},
-            )
+            partner = await accounts.get_selectable_partner(data.agent_of_record_id)
             if not partner:
                 raise HTTPException(status_code=404, detail="Agent of Record not found")
             update_data["agent_of_record_id"] = data.agent_of_record_id
-            update_data["agent_of_record_name"] = partner.get("name")
+            update_data["agent_of_record_name"] = partner.name
         else:
             update_data["agent_of_record_id"] = None
             update_data["agent_of_record_name"] = None
@@ -528,20 +452,17 @@ async def update_opportunity(
     
     update_data["updated_at"] = datetime.now(timezone.utc)
     
-    await db.opportunities.update_one(
-        apply_soft_delete_filter({"opportunity_id": opportunity_id}),
-        {"$set": update_data}
-    )
-    
+    updated = await repo.update_opportunity(opportunity_id, update_data)
+
     logger.info(f"Opportunity updated: {opportunity_id} by {current_user.email}")
 
-    updated_opp = await db.opportunities.find_one(apply_soft_delete_filter({"opportunity_id": opportunity_id}), {"_id": 0})
-    await emit_event("opportunities", "updated", record=updated_opp, old_record=opp, user_id=current_user.user_id, user_email=current_user.email)
-    return updated_opp
+    await emit_event("opportunities", "updated", record=updated.model_dump() if updated else None, old_record=opp, user_id=current_user.user_id, user_email=current_user.email)
+    return api_doc(updated) if updated else None
 
 
 @router.delete("/opportunities/{opportunity_id}")
-async def delete_opportunity(opportunity_id: str, current_user=Depends(get_current_user)):
+async def delete_opportunity(opportunity_id: str, current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     """Soft-delete an opportunity.
 
     Sets deleted_at + deleted_by on the document. The document is
@@ -552,23 +473,13 @@ async def delete_opportunity(opportunity_id: str, current_user=Depends(get_curre
     if not has_perm(current_user, "opportunities.delete"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
 
-    db = get_db()
+    repo = OpportunitiesRepository(pg)
 
-    # Atomic: only soft-delete if not already deleted
+    # Atomic (CAS): only soft-delete if not already deleted
     now = datetime.now(timezone.utc)
-    result = await db.opportunities.update_one(
-        {"opportunity_id": opportunity_id, "deleted_at": None},
-        {"$set": {
-            "deleted_at": now,
-            "deleted_by": current_user.user_id,
-        }},
-    )
-
-    if result.matched_count == 0:
+    if not await repo.soft_delete(opportunity_id, deleted_by=current_user.user_id, at=now):
         # Disambiguate: does it exist at all?
-        existing = await db.opportunities.find_one(
-            {"opportunity_id": opportunity_id}, {"_id": 0}
-        )
+        existing = await repo.get_opportunity(opportunity_id, include_deleted=True)
         if not existing:
             raise HTTPException(status_code=404, detail="Opportunity not found")
         # It exists but already deleted
@@ -578,21 +489,19 @@ async def delete_opportunity(opportunity_id: str, current_user=Depends(get_curre
         )
 
     # Fetch the now-soft-deleted record for the event emission
-    record = await db.opportunities.find_one(
-        {"opportunity_id": opportunity_id}, {"_id": 0}
-    )
+    record = await repo.get_opportunity(opportunity_id, include_deleted=True)
 
     logger.info(f"Opportunity soft-deleted: {opportunity_id} by {current_user.email}")
     await emit_event(
         "opportunities", "soft_deleted",
-        record=record,
+        record=record.model_dump() if record else None,
         user_id=current_user.user_id,
     )
 
     return {
         "message": "Opportunity moved to trash",
         "opportunity_id": opportunity_id,
-        "deleted_at": now.isoformat(),
+        "deleted_at": now.isoformat(),   # already +00:00 (aware UTC), as D34 emits
         "restorable": True,
     }
 
@@ -601,23 +510,17 @@ async def delete_opportunity(opportunity_id: str, current_user=Depends(get_curre
 async def restore_opportunity(
     opportunity_id: str,
     current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session),
 ):
     """Restore a soft-deleted opportunity from trash."""
     if not has_perm(current_user, "opportunities.restore"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
 
-    db = get_db()
+    repo = OpportunitiesRepository(pg)
 
-    # Atomic: only restore if currently deleted
-    result = await db.opportunities.update_one(
-        {"opportunity_id": opportunity_id, "deleted_at": {"$ne": None}},
-        {"$set": {"deleted_at": None, "deleted_by": None}},
-    )
-
-    if result.matched_count == 0:
-        existing = await db.opportunities.find_one(
-            {"opportunity_id": opportunity_id}, {"_id": 0}
-        )
+    # Atomic (CAS): only restore if currently deleted
+    if not await repo.restore(opportunity_id):
+        existing = await repo.get_opportunity(opportunity_id, include_deleted=True)
         if not existing:
             raise HTTPException(status_code=404, detail="Opportunity not found")
         raise HTTPException(
@@ -625,14 +528,12 @@ async def restore_opportunity(
             detail="Opportunity is not in trash — nothing to restore."
         )
 
-    record = await db.opportunities.find_one(
-        {"opportunity_id": opportunity_id}, {"_id": 0}
-    )
+    record = await repo.get_opportunity(opportunity_id, include_deleted=True)
 
     logger.info(f"Opportunity restored: {opportunity_id} by {current_user.email}")
     await emit_event(
         "opportunities", "restored",
-        record=record,
+        record=record.model_dump() if record else None,
         user_id=current_user.user_id,
     )
 
@@ -646,25 +547,24 @@ async def restore_opportunity(
 async def update_opportunity_stage(
     opportunity_id: str,
     stage: str,
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)
 ):
     """Update only the stage of an opportunity (for Kanban drag-and-drop)."""
-    db = get_db()
-    
+    repo = OpportunitiesRepository(pg)
+
     if stage not in OPPORTUNITY_STAGES:
         raise HTTPException(status_code=400, detail=f"Invalid stage. Must be one of: {', '.join(OPPORTUNITY_STAGES)}")
-    
-    opp = await db.opportunities.find_one(apply_soft_delete_filter({"opportunity_id": opportunity_id}), {"_id": 0})
-    if not opp:
+
+    opp_m = await repo.get_opportunity(opportunity_id)
+    if not opp_m:
         raise HTTPException(status_code=404, detail="Opportunity not found")
-    
+    opp = opp_m.model_dump()
+
     if not can_edit_opportunity(current_user, opp):
         raise HTTPException(status_code=403, detail="You can only edit your own opportunities")
-    
-    await db.opportunities.update_one(
-        apply_soft_delete_filter({"opportunity_id": opportunity_id}),
-        {"$set": {"stage": stage, "updated_at": datetime.now(timezone.utc)}}
-    )
+
+    await repo.set_stage(opportunity_id, stage)
     
     logger.info(f"Opportunity stage updated: {opportunity_id} -> {stage} by {current_user.email}")
     await emit_event("opportunities", "stage_changed", record={"opportunity_id": opportunity_id, "stage": stage}, old_record=opp, user_id=current_user.user_id, user_email=current_user.email)
@@ -678,15 +578,17 @@ async def update_opportunity_stage(
 async def add_opportunity_note(
     opportunity_id: str,
     note_text: str,
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)
 ):
     """Add a note to an opportunity."""
-    db = get_db()
-    
-    opp = await db.opportunities.find_one(apply_soft_delete_filter({"opportunity_id": opportunity_id}), {"_id": 0})
-    if not opp:
+    repo = OpportunitiesRepository(pg)
+
+    opp_m = await repo.get_opportunity(opportunity_id)
+    if not opp_m:
         raise HTTPException(status_code=404, detail="Opportunity not found")
-    
+    opp = opp_m.model_dump()
+
     if not can_edit_opportunity(current_user, opp):
         raise HTTPException(status_code=403, detail="You can only add notes to your own opportunities")
     
@@ -698,14 +600,8 @@ async def add_opportunity_note(
         "created_at": datetime.now(timezone.utc).isoformat()
     }
     
-    await db.opportunities.update_one(
-        apply_soft_delete_filter({"opportunity_id": opportunity_id}),
-        {
-            "$push": {"notes": note},
-            "$set": {"updated_at": datetime.now(timezone.utc)}
-        }
-    )
-    
+    await repo.add_note(opportunity_id, note)
+
     logger.info(f"Note added to opportunity: {opportunity_id} by {current_user.email}")
     
     return {"message": "Note added successfully", "note": note}
@@ -715,25 +611,20 @@ async def add_opportunity_note(
 async def delete_opportunity_note(
     opportunity_id: str,
     note_id: str,
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)
 ):
     """Delete a note from an opportunity."""
-    db = get_db()
-    
-    opp = await db.opportunities.find_one(apply_soft_delete_filter({"opportunity_id": opportunity_id}), {"_id": 0})
-    if not opp:
+    repo = OpportunitiesRepository(pg)
+
+    opp_m = await repo.get_opportunity(opportunity_id)
+    if not opp_m:
         raise HTTPException(status_code=404, detail="Opportunity not found")
-    
-    if not can_edit_opportunity(current_user, opp):
+
+    if not can_edit_opportunity(current_user, opp_m.model_dump()):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    
-    await db.opportunities.update_one(
-        apply_soft_delete_filter({"opportunity_id": opportunity_id}),
-        {
-            "$pull": {"notes": {"note_id": note_id}},
-            "$set": {"updated_at": datetime.now(timezone.utc)}
-        }
-    )
+
+    await repo.remove_note(opportunity_id, note_id)
     
     return {"message": "Note deleted successfully"}
 
@@ -744,10 +635,11 @@ async def delete_opportunity_note(
 async def upload_attachment(
     opportunity_id: str,
     file: UploadFile = File(...),
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)
 ):
     """Upload an attachment to an opportunity."""
-    db = get_db()
+    repo = OpportunitiesRepository(pg)
 
     # Validate file extension and size
     ALLOWED_EXTENSIONS = {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".csv", ".png", ".jpg", ".jpeg", ".gif", ".txt", ".eml"}
@@ -757,11 +649,11 @@ async def upload_attachment(
     if file_ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=400, detail=f"File type '{file_ext}' not allowed. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}")
 
-    opp = await db.opportunities.find_one(apply_soft_delete_filter({"opportunity_id": opportunity_id}), {"_id": 0})
-    if not opp:
+    opp_m = await repo.get_opportunity(opportunity_id)
+    if not opp_m:
         raise HTTPException(status_code=404, detail="Opportunity not found")
 
-    if not can_edit_opportunity(current_user, opp):
+    if not can_edit_opportunity(current_user, opp_m.model_dump()):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
 
     # Create uploads directory if it doesn't exist
@@ -792,14 +684,8 @@ async def upload_attachment(
         "uploaded_at": datetime.now(timezone.utc).isoformat()
     }
     
-    await db.opportunities.update_one(
-        apply_soft_delete_filter({"opportunity_id": opportunity_id}),
-        {
-            "$push": {"attachments": attachment},
-            "$set": {"updated_at": datetime.now(timezone.utc)}
-        }
-    )
-    
+    await repo.add_attachment(opportunity_id, attachment)
+
     logger.info(f"Attachment uploaded to opportunity: {opportunity_id} by {current_user.email}")
     
     return {"message": "Attachment uploaded successfully", "attachment": attachment}
@@ -810,13 +696,13 @@ async def download_attachment(
     opportunity_id: str,
     attachment_id: str,
     current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session),
 ):
     """Serve an opportunity attachment for inline viewing or download."""
-    db = get_db()
-
-    opp = await db.opportunities.find_one(apply_soft_delete_filter({"opportunity_id": opportunity_id}), {"_id": 0})
-    if not opp:
+    opp_m = await OpportunitiesRepository(pg).get_opportunity(opportunity_id)
+    if not opp_m:
         raise HTTPException(status_code=404, detail="Opportunity not found")
+    opp = opp_m.model_dump()
 
     # RBAC — mirrors GET /opportunities/{id}: anyone allowed to view the
     # opportunity may view its attachments.
@@ -857,14 +743,16 @@ async def download_attachment(
 async def delete_attachment(
     opportunity_id: str,
     attachment_id: str,
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)
 ):
     """Delete an attachment from an opportunity."""
-    db = get_db()
-    
-    opp = await db.opportunities.find_one(apply_soft_delete_filter({"opportunity_id": opportunity_id}), {"_id": 0})
-    if not opp:
+    repo = OpportunitiesRepository(pg)
+
+    opp_m = await repo.get_opportunity(opportunity_id)
+    if not opp_m:
         raise HTTPException(status_code=404, detail="Opportunity not found")
+    opp = opp_m.model_dump()
     
     if not can_edit_opportunity(current_user, opp):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
@@ -880,13 +768,7 @@ async def delete_attachment(
             logger.error(f"Error deleting file: {e}")
     
     # Remove from database
-    await db.opportunities.update_one(
-        apply_soft_delete_filter({"opportunity_id": opportunity_id}),
-        {
-            "$pull": {"attachments": {"attachment_id": attachment_id}},
-            "$set": {"updated_at": datetime.now(timezone.utc)}
-        }
-    )
+    await repo.remove_attachment(opportunity_id, attachment_id)
     
     return {"message": "Attachment deleted successfully"}
 
@@ -900,23 +782,12 @@ async def get_dropdown_data(
     pg: AsyncSession = Depends(get_session)
 ):
     """Get all dropdown data for opportunity forms (accounts, contacts, users, partners)."""
-    db = get_db()
-    
-    # Get accounts with is_test_data flag
-    accounts = await db.accounts.find(
-        {"is_active": {"$ne": False}},
-        {"_id": 0, "account_id": 1, "name": 1, "is_test_data": 1}
-    ).sort("name", 1).to_list(1000)
-    
-    # Get contacts (filtered by account if provided) with is_test_data flag
-    contact_filter = {"is_active": {"$ne": False}}
-    if account_id:
-        contact_filter["account_id"] = account_id
-    
-    contacts = await db.contacts.find(
-        contact_filter,
-        {"_id": 0, "contact_id": 1, "name": 1, "account_id": 1, "is_test_data": 1}
-    ).sort("name", 1).to_list(1000)
+    accounts_repo = AccountsRepository(pg)
+
+    # Accounts / contacts with is_test_data flag: the Mongo projections' keys only.
+    # (accounts.is_active had no writer, so its `$ne False` filter matched every row: D33.)
+    accounts = await accounts_repo.list_accounts_for_dropdown(limit=1000)
+    contacts = await ContactsRepository(pg).list_contacts_for_dropdown(account_id or None, limit=1000)
     
     # Get users (for opportunity owner and sales ops) with is_test_data flag
     user_objs = await UserRepository(pg).list_users(is_active=True, limit=500)
@@ -933,13 +804,10 @@ async def get_dropdown_data(
     ]
     
     # Get partners (for agent of record) with is_test_data flag. Uses the same
-    # _SELECTABLE_PARTNER_FILTER as the create/update validators so the dropdown
+    # selectable-partner rule as the create/update validators so the dropdown
     # can never offer a terminated partner that the server would then reject.
     # account_id is aliased to partner_id below so the frontend shape is stable.
-    partner_accounts = await db.accounts.find(
-        _SELECTABLE_PARTNER_FILTER,
-        {"_id": 0, "account_id": 1, "name": 1, "is_test_data": 1},
-    ).sort("name", 1).to_list(500)
+    partner_accounts = await accounts_repo.list_selectable_partners_for_dropdown(limit=500)
     partners = [
         {
             "partner_id": a["account_id"],
@@ -974,30 +842,27 @@ async def get_dropdown_data(
 # ---- STATISTICS ----
 
 @router.get("/opportunities/stats/by-stage")
-async def get_opportunities_by_stage(current_user=Depends(get_current_user)):
+async def get_opportunities_by_stage(current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     """Get count of opportunities grouped by stage."""
-    db = get_db()
-    
-    # Build base filter based on permissions
-    base_filter = {}
+    # Permission-based owner restriction
+    owner_id = None
     if not has_perm(current_user, "opportunities.view.all"):
         if has_perm(current_user, "opportunities.view.own"):
-            base_filter["opportunity_owner_id"] = current_user.user_id
+            owner_id = current_user.user_id
         else:
             raise HTTPException(status_code=403, detail="Insufficient permissions")
-    
+
     # Initialize stats
     stats = {stage: {"count": 0, "total_amount": 0} for stage in OPPORTUNITY_STAGES}
-    
-    # Get all opportunities
-    opportunities = await db.opportunities.find(apply_soft_delete_filter(base_filter), {"_id": 0, "stage": 1, "amount": 1}).to_list(5000)
-    
-    for opp in opportunities:
-        stage = opp.get("stage", "prospect_opp")
+
+    # Live opportunities' (stage, amount), cap 5000 as before; summed here.
+    for stage, amount in await OpportunitiesRepository(pg).list_stage_amounts(owner_id=owner_id, limit=5000):
+        stage = stage or "prospect_opp"
         if stage in stats:
             stats[stage]["count"] += 1
-            stats[stage]["total_amount"] += opp.get("amount", 0)
-    
+            stats[stage]["total_amount"] += amount or 0
+
     return stats
 
 
@@ -1006,7 +871,8 @@ async def get_opportunities_by_stage(current_user=Depends(get_current_user)):
 @router.post("/opportunities/{opportunity_id}/convert-to-deal")
 async def convert_opportunity_to_deal(
     opportunity_id: str,
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)
 ):
     """
     Convert a Closed Won opportunity to a Deal in Deal Management.
@@ -1019,17 +885,20 @@ async def convert_opportunity_to_deal(
     - Creates Contract(s) from OpportunitySOW data (1 per LOB)
     - Maps OpportunityResourceAssignment → Contract.resources
     - Marks opportunity as converted (prevents duplicate conversions)
+
+    Phase 3a (D14): the deal insert + converted mark are one Postgres transaction,
+    committed first; contracts (Mongo until Phase 4a) are then inserted through
+    contracts_legacy_write, each failure logged. SOWs are read through
+    opportunity_sows_legacy_read (until 3b), assignments through
+    opportunity_resource_assignments_legacy_read (until Phase 6).
     """
-    db = get_db()
-    
+    repo = OpportunitiesRepository(pg)
+
     # Fetch the opportunity
-    opportunity = await db.opportunities.find_one(
-        apply_soft_delete_filter({"opportunity_id": opportunity_id}),
-        {"_id": 0}
-    )
-    
-    if not opportunity:
+    opp_m = await repo.get_opportunity(opportunity_id)
+    if not opp_m:
         raise HTTPException(status_code=404, detail="Opportunity not found")
+    opportunity = opp_m.model_dump()
     
     # Check permissions
     if not can_edit_opportunity(current_user, opportunity):
@@ -1081,17 +950,18 @@ async def convert_opportunity_to_deal(
     }
     
     try:
-        # Insert the new Deal
-        await db.deals.insert_one(deal_doc)
-        
+        # Insert the new Deal and mark the opportunity converted: one Postgres
+        # transaction, committed before any Mongo write (D14).
+        now = datetime.now(timezone.utc)
+        await DealsRepository(pg).create_deal(deal_doc)
+        await repo.mark_converted(opportunity_id, deal_id=deal_id, at=now)
+        await pg.commit()
+
         # Phase 3C: Create Contracts from SOWs
         created_contracts = []
-        
-        # Fetch all SOWs for this opportunity
-        sows = await db.opportunity_sows.find(
-            {"opportunity_id": opportunity_id},
-            {"_id": 0}
-        ).to_list(100)
+
+        # Fetch all SOWs for this opportunity (opportunity_sows_legacy_read, D15)
+        sows = await opportunity_sows_legacy_read(opportunity_id)
         
         # Create one Contract per completed SOW
         for sow in sows:
@@ -1119,14 +989,9 @@ async def convert_opportunity_to_deal(
             selected_assignment_ids = sow.get("selected_resource_assignment_ids", [])
             
             if selected_assignment_ids:
-                # Fetch the selected resource assignments
-                resource_assignments = await db.opportunity_resource_assignments.find(
-                    {
-                        "opportunity_id": opportunity_id,
-                        "assignment_id": {"$in": selected_assignment_ids}
-                    },
-                    {"_id": 0}
-                ).to_list(100)
+                # Fetch the selected resource assignments (legacy read, Phase 6)
+                resource_assignments = await opportunity_resource_assignments_legacy_read(
+                    opportunity_id, selected_assignment_ids)
                 
                 for assignment in resource_assignments:
                     # Map resource assignment to contract resource format
@@ -1209,27 +1074,22 @@ async def convert_opportunity_to_deal(
                 "updated_at": datetime.now(timezone.utc)
             }
             
-            await db.contracts.insert_one(contract_doc)
+            try:
+                await contracts_legacy_write_insert(contract_doc)
+            except Exception:
+                # D14: the deal + converted mark are committed; log, then surface the
+                # failure as the Mongo-era handler did (500 below).
+                logger.exception(f"contracts_legacy_write failed for opportunity {opportunity_id} "
+                                 f"SOW {sow.get('sow_id')} (deal {deal_id} already committed)")
+                raise
             created_contracts.append({
                 "contract_id": contract_id,
                 "line_of_business": lob,
                 "sow_id": sow.get("sow_id")
             })
-            
+
             logger.info(f"Contract {contract_id} created from SOW {sow.get('sow_id')} for LOB {lob}")
-        
-        # Mark opportunity as converted
-        await db.opportunities.update_one(
-            apply_soft_delete_filter({"opportunity_id": opportunity_id}),
-            {
-                "$set": {
-                    "converted_to_deal_id": deal_id,
-                    "converted_at": datetime.now(timezone.utc),
-                    "updated_at": datetime.now(timezone.utc)
-                }
-            }
-        )
-        
+
         logger.info(f"Opportunity {opportunity_id} converted to Deal {deal_id} with {len(created_contracts)} contract(s) by user {current_user.user_id}")
         
         return {

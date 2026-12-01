@@ -5,7 +5,11 @@ from typing import Optional
 import uuid
 import logging
 
-from database import get_db
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from db.session import get_session
+from repositories.dashboards import DashboardsRepository
+from services.api_time import api_doc
 from auth_helper import get_current_user, has_perm
 from services.audit_service import log_action
 from services.field_registry import register_fields, register_module_events, register_module_config
@@ -24,37 +28,33 @@ register_fields("dashboards", "dashboard", [
 
 
 @router.get("/dashboards")
-async def get_user_dashboards(current_user=Depends(get_current_user)):
+async def get_user_dashboards(current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     """Get all dashboards for current user."""
     if not has_perm(current_user, "dashboards.view"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    db = get_db()
-    dashboards = await db.dashboards.find(
-        {"user_id": current_user.user_id},
-        {"_id": 0}
-    ).sort("order", 1).to_list(100)
-    
+    dashboards = [api_doc(d) for d in
+                  await DashboardsRepository(pg).list_dashboards_for_user(current_user.user_id, limit=100)]
+
     return {"items": dashboards, "total": len(dashboards)}
 
 
 @router.post("/dashboards")
-async def create_dashboard(data: DashboardCreate, current_user=Depends(get_current_user)):
+async def create_dashboard(data: DashboardCreate, current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     """Create a new dashboard."""
     if not has_perm(current_user, "dashboards.create"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    db = get_db()
-    
-    # If this is set as default, unset other defaults
+    repo = DashboardsRepository(pg)
+
+    # If this is set as default, unset other defaults (same request transaction
+    # as the insert below, §A6.2)
     if data.is_default:
-        await db.dashboards.update_many(
-            {"user_id": current_user.user_id},
-            {"$set": {"is_default": False}}
-        )
-    
-    # Get next order number
-    existing = await db.dashboards.find({"user_id": current_user.user_id}, {"_id": 0, "order": 1}).to_list(100)
-    max_order = max([d.get("order", 0) for d in existing], default=-1)
-    
+        await repo.clear_default(current_user.user_id)
+
+    # Get next order number (-1 when the user has none)
+    max_order = await repo.max_order_for_user(current_user.user_id)
+
     dashboard_id = f"dash_{uuid.uuid4().hex[:12]}"
     doc = {
         "dashboard_id": dashboard_id,
@@ -66,118 +66,95 @@ async def create_dashboard(data: DashboardCreate, current_user=Depends(get_curre
         "created_at": datetime.now(timezone.utc),
         "updated_at": datetime.now(timezone.utc),
     }
-    
-    await db.dashboards.insert_one(doc)
-    doc.pop("_id", None)
-    
+
+    created = await repo.create_dashboard(doc)
+
     await log_action("dashboard.create", current_user.user_id, current_user.email, "dashboard", dashboard_id, {"name": doc["name"]})
-    return doc
+    # D24: the stored model adds is_test_data (null) to this response; declared at step 6.
+    return api_doc(created)
 
 
 @router.get("/dashboards/{dashboard_id}")
-async def get_dashboard(dashboard_id: str, current_user=Depends(get_current_user)):
+async def get_dashboard(dashboard_id: str, current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     """Get dashboard details."""
     if not has_perm(current_user, "dashboards.view"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    db = get_db()
-    dashboard = await db.dashboards.find_one(
-        {"dashboard_id": dashboard_id, "user_id": current_user.user_id},
-        {"_id": 0}
-    )
+    dashboard = await DashboardsRepository(pg).get_dashboard(dashboard_id, user_id=current_user.user_id)
     if not dashboard:
         raise HTTPException(status_code=404, detail="Dashboard not found")
-    
-    return dashboard
+
+    return api_doc(dashboard)
 
 
 @router.put("/dashboards/{dashboard_id}")
-async def update_dashboard(dashboard_id: str, data: DashboardUpdate, current_user=Depends(get_current_user)):
+async def update_dashboard(dashboard_id: str, data: DashboardUpdate, current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     """Update dashboard (including widget positions)."""
     if not has_perm(current_user, "dashboards.edit"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    db = get_db()
-    
-    dashboard = await db.dashboards.find_one(
-        {"dashboard_id": dashboard_id, "user_id": current_user.user_id},
-        {"_id": 0}
-    )
-    if not dashboard:
+    repo = DashboardsRepository(pg)
+
+    if not await repo.get_dashboard(dashboard_id, user_id=current_user.user_id):
         raise HTTPException(status_code=404, detail="Dashboard not found")
-    
+
     update_doc = {k: v for k, v in data.model_dump(exclude_unset=True).items() if v is not None}
-    
-    # If setting as default, unset others
+
+    # If setting as default, unset others (same transaction as the update)
     if data.is_default:
-        await db.dashboards.update_many(
-            {"user_id": current_user.user_id, "dashboard_id": {"$ne": dashboard_id}},
-            {"$set": {"is_default": False}}
-        )
-    
+        await repo.clear_default(current_user.user_id, except_dashboard_id=dashboard_id)
+
     update_doc["updated_at"] = datetime.now(timezone.utc)
-    
-    await db.dashboards.update_one(
-        {"dashboard_id": dashboard_id},
-        {"$set": update_doc}
-    )
-    
-    return await db.dashboards.find_one({"dashboard_id": dashboard_id}, {"_id": 0})
+
+    updated = await repo.update_dashboard(dashboard_id, update_doc)
+
+    return api_doc(updated) if updated else None
 
 
 @router.delete("/dashboards/{dashboard_id}")
-async def delete_dashboard(dashboard_id: str, current_user=Depends(get_current_user)):
+async def delete_dashboard(dashboard_id: str, current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     """Delete a dashboard."""
     if not has_perm(current_user, "dashboards.delete"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    db = get_db()
-    
-    result = await db.dashboards.delete_one(
-        {"dashboard_id": dashboard_id, "user_id": current_user.user_id}
-    )
-    
-    if result.deleted_count == 0:
+
+    if not await DashboardsRepository(pg).delete_dashboard(dashboard_id, user_id=current_user.user_id):
         raise HTTPException(status_code=404, detail="Dashboard not found")
-    
+
     await log_action("dashboard.delete", current_user.user_id, current_user.email, "dashboard", dashboard_id)
     return {"message": "Dashboard deleted"}
 
 
 @router.post("/dashboards/{dashboard_id}/widgets")
-async def add_widget(dashboard_id: str, widget: DashboardWidget, current_user=Depends(get_current_user)):
+async def add_widget(dashboard_id: str, widget: DashboardWidget, current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     """Add a widget to dashboard."""
     if not has_perm(current_user, "dashboards.edit"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    db = get_db()
-    
-    dashboard = await db.dashboards.find_one(
-        {"dashboard_id": dashboard_id, "user_id": current_user.user_id},
-        {"_id": 0}
-    )
-    if not dashboard:
+    repo = DashboardsRepository(pg)
+
+    if not await repo.get_dashboard(dashboard_id, user_id=current_user.user_id):
         raise HTTPException(status_code=404, detail="Dashboard not found")
-    
+
     widget_id = f"widget_{uuid.uuid4().hex[:12]}"
     widget_doc = {**widget.model_dump(), "widget_id": widget_id}
-    
-    await db.dashboards.update_one(
-        {"dashboard_id": dashboard_id},
-        {"$push": {"widgets": widget_doc}, "$set": {"updated_at": datetime.now(timezone.utc)}}
-    )
-    
+
+    # $push as one statement (JSONB append) + updated_at
+    await repo.add_widget(dashboard_id, widget_doc)
+
     return {"message": "Widget added", "widget_id": widget_id}
 
 
 @router.delete("/dashboards/{dashboard_id}/widgets/{widget_id}")
-async def remove_widget(dashboard_id: str, widget_id: str, current_user=Depends(get_current_user)):
+async def remove_widget(dashboard_id: str, widget_id: str, current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     """Remove a widget from dashboard."""
     if not has_perm(current_user, "dashboards.edit"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    db = get_db()
-    
-    await db.dashboards.update_one(
-        {"dashboard_id": dashboard_id, "user_id": current_user.user_id},
-        {"$pull": {"widgets": {"widget_id": widget_id}}, "$set": {"updated_at": datetime.now(timezone.utc)}}
-    )
-    
+
+    # $pull by widget_id as one statement, scoped to the caller's dashboard
+    await DashboardsRepository(pg).remove_widget(dashboard_id, widget_id, user_id=current_user.user_id)
+
     return {"message": "Widget removed"}
 
 

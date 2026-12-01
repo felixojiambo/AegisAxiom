@@ -3,7 +3,11 @@
 from services.ai.agents.base import BaseAgent
 from services.ai.agents.registry import register
 from services.ai.query_interpreter import build_commission_filters
-from services.ai.data_fetcher import run_aggregations, format_summary
+from services.ai.data_fetcher import (
+    format_summary, label_aggregation_results, normalize_aggregation_specs, run_aggregations,
+)
+from db.session import get_sessionmaker
+from repositories.commissions import CommissionsRepository
 
 
 _ZOHO_COMMISSIONS_FIELDS = {
@@ -80,33 +84,37 @@ COMMUNICATION RULES:
 - NEVER hallucinate data not present above."""
 
     async def fetch_data(self, db, user, query: dict) -> dict:
-        local_filter, zoho_filter, limit = build_commission_filters(query, user)
+        # commissions is on Postgres (Phase 3a, D28/D33): repository.
+        # zoho_commissions stays on Mongo (Phase 10).
+        local_scope, local_query, zoho_filter, limit = build_commission_filters(query, user)
         sort_field = query.get("sort_field") or "created_at"
-        sort_dir = -1 if query.get("sort_direction", "desc") == "desc" else 1
+        descending = query.get("sort_direction", "desc") == "desc"
         aggregations = query.get("aggregations", [])
 
-        local_docs = await db.commissions.find(local_filter, {"_id": 0}).sort(sort_field, sort_dir).limit(limit).to_list(limit)
-        zoho_docs = await db.zoho_commissions.find(zoho_filter, {"_id": 0}).sort("synced_at", -1).limit(limit).to_list(limit)
+        summaries = {}
+        async with get_sessionmaker()() as pg:
+            repo = CommissionsRepository(pg)
+            local_docs = [c.model_dump(exclude_none=True) for c in await repo.search_for_ai(
+                local_scope, local_query, sort_field=sort_field, descending=descending, limit=limit)]
+            zoho_docs = await db.zoho_commissions.find(zoho_filter, {"_id": 0}).sort("synced_at", -1).limit(limit).to_list(limit)
+
+            # Run aggregations if requested
+            if aggregations:
+                summaries["commissions"] = label_aggregation_results(await repo.aggregate_for_ai(
+                    local_scope, local_query, normalize_aggregation_specs(aggregations)))
+                summaries["zoho_commissions"] = await run_aggregations(
+                    db, "zoho_commissions", zoho_filter, aggregations)
+
+            # Only compute total count when needed (aggregations or truncation detected)
+            hit_limit = len(local_docs) == limit or len(zoho_docs) == limit
+            total = None
+            if aggregations or hit_limit:
+                total = (
+                    await repo.count_for_ai(local_scope, local_query)
+                    + await db.zoho_commissions.count_documents(zoho_filter)
+                )
 
         docs = local_docs + zoho_docs
-
-        # Run aggregations if requested
-        summaries = {}
-        if aggregations:
-            for coll, filt in [("commissions", local_filter), ("zoho_commissions", zoho_filter)]:
-                result = await run_aggregations(db, coll, filt, aggregations)
-                if result:
-                    summaries[coll] = result
-
-        summary_str = format_summary(summaries)
-
-        # Only compute total count when needed (aggregations or truncation detected)
-        hit_limit = len(local_docs) == limit or len(zoho_docs) == limit
-        total = None
-        if aggregations or hit_limit:
-            total = (
-                await db.commissions.count_documents(local_filter)
-                + await db.zoho_commissions.count_documents(zoho_filter)
-            )
+        summary_str = format_summary({k: v for k, v in summaries.items() if v})
 
         return {"docs": docs, "summary": summary_str, "total_count": total}

@@ -11,7 +11,8 @@ import random
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from database import init, get_db
+from repositories.accounts import AccountsRepository
+from repositories.contacts import ContactsRepository
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -33,21 +34,26 @@ DEPARTMENTS = [
 ]
 
 async def seed_contacts():
-    """Create test contacts for various accounts."""
-    db = get_db()
+    """Create test contacts for various accounts (Postgres, Phase 3a)."""
+    from db.session import get_sessionmaker
+    async with get_sessionmaker()() as _pg:
+        async with _pg.begin():
+            await _seed_contacts(_pg)
+
+
+async def _seed_contacts(pg):
+    contacts_repo = ContactsRepository(pg)
     
     # Check existing
-    existing_count = await db.contacts.count_documents({"is_test_data": True, "source": "seed"})
+    existing_count = await contacts_repo.count_seed_contacts()
     if existing_count > 0:
         print(f"⚠️  Found {existing_count} existing seed contacts. Deleting...")
-        result = await db.contacts.delete_many({"is_test_data": True, "source": "seed"})
-        print(f"✓ Deleted {result.deleted_count} seed contacts")
+        deleted = await contacts_repo.delete_seed_contacts()
+        print(f"✓ Deleted {deleted} seed contacts")
     
     # Get random accounts (exclude Internal Users)
-    accounts = await db.accounts.find(
-        {"account_id": {"$ne": "acc_internal_users"}},
-        {"_id": 0, "account_id": 1, "name": 1}
-    ).limit(50).to_list(50)
+    accounts = [{"account_id": a.account_id, "name": a.name} for a in
+                await AccountsRepository(pg).list_first_accounts(50, exclude_ids=["acc_internal_users"])]
     
     if len(accounts) < 10:
         print("❌ Need at least 10 accounts to seed contacts. Please seed accounts first.")
@@ -105,7 +111,7 @@ async def seed_contacts():
     
     # Insert all contacts
     if contacts:
-        await db.contacts.insert_many(contacts)
+        await contacts_repo.create_contacts(contacts)
         print(f"✓ Created {len(contacts)} seed contacts")
     
     # Print summary
@@ -120,5 +126,4 @@ async def seed_contacts():
 
 
 if __name__ == "__main__":
-    init(os.environ["MONGO_URL"], os.environ["DB_NAME"])
     asyncio.run(seed_contacts())

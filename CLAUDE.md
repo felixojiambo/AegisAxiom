@@ -37,17 +37,29 @@ still on Mongo. Three rules keep that honest (plan §A2, CONVENTIONS.md).
 2. **Cross-domain reads of migrated data go through that domain's repository** —
    never a raw query into another domain's tables, never Mongo.
 3. **Reads of unmigrated data from migrated code go through a narrow, read-only
-   shim named `*_legacy_read`**, carrying an inline annotation that names the
-   phase which deletes it. No shim may exist without a named executioner.
+   shim named `*_legacy_read`**; **writes from migrated code into unmigrated
+   collections go through a narrow shim named `*_legacy_write`** (e.g.
+   `contracts_legacy_write`). Each shim carries an inline annotation that names
+   the phase which deletes it. No shim may exist without a named executioner.
+   A write shim that cascades a delete runs **after** the Postgres parent delete
+   commits, and logs (does not swallow) any Mongo failure. (Phase 3, D14,
+   2026-11-28.)
 
 **Live shim inventory (keep this table current — it is a deliverable of every
 phase that adds or removes one):**
 
-| Shim | Reads | Deleted in |
+| Shim | Reads / writes | Deleted in |
 |---|---|---|
 | `ai_employees_legacy_read` | `db.ai_employees` (`auth_helper.py`) | Phase 8 |
 | `tenant_app_grants_legacy_read` | `db.tenant_app_grants` (`middleware/tenant_scoping.py`) | Phase 8 |
 | `app_registry_legacy_read` | `db.app_registry` (`middleware/tenant_scoping.py`) | Phase 8 |
+| `contracts_legacy_read` | `db.contracts` (`auth_helper.py`: contractor scope in `_contractor_account_ids` (serves `get_deal_scope` + `get_account_scope`; the `get_deal_filter`/`get_account_filter` dict builders were deleted in Phase 3a step 4), `get_invoice_filter`, `get_job_filter`, `get_project_filter` ×2; annotated 2026-11-28, Phase 3 D30. `routes/user_resource_types.py` resource-type name fallback; annotated Phase 3a step 4, D10) | Phase 4a |
+| `contracts_legacy_write` | `db.contracts` delete_many (`routes/crm.py` delete_account cascade) and insert_one (`routes/opportunities.py` convert_opportunity_to_deal), via `services/crm_legacy_shims.py` (Phase 3 D14) | Phase 4a |
+| `invoices_legacy_write` | `db.invoices` delete_many (`routes/crm.py` delete_account, delete_deal cascades), via `services/crm_legacy_shims.py` (D14) | Phase 4b |
+| `field_jobs_legacy_write` | `db.field_jobs` delete_many (`routes/crm.py` delete_account cascade), via `services/crm_legacy_shims.py` (D14) | Phase 5 |
+| `opportunity_sows_legacy_read` | `db.opportunity_sows` (`routes/opportunities.py` convert_opportunity_to_deal), via `services/crm_legacy_shims.py` (D15) | Phase 3b |
+| `opportunity_resource_assignments_legacy_read` | `db.opportunity_resource_assignments` (`routes/opportunities.py` convert_opportunity_to_deal), via `services/crm_legacy_shims.py` (D6) | Phase 6 |
+| `hardware_material_requests_legacy_read` | `db.hardware_material_requests` count (`routes/distributors.py`), via `services/crm_legacy_shims.py` (D6) | Phase 6 |
 | ~~`roles_legacy_read`~~ | ~~`db.roles` (`auth_helper.py`; unannotated copy in `routes/projects_events.py`)~~ | **Deleted in Phase 2b** → `RolesRepository.get_role_permissions` |
 
 Phase 11's gate requires zero shims.
@@ -60,10 +72,13 @@ Phase 11's gate requires zero shims.
 - **Repositories return the existing Pydantic models** (`User`, `Tenant`,
   `OrganizationBranding`, …) via `Model.model_validate(row, from_attributes=True)`.
   Where the Mongo era had no model, define a small local DTO in the repository
-  module. Callers must not learn about SQLAlchemy rows.
-- **API response shapes are byte-compatible** across a cutover unless the task
-  says otherwise. `scripts/capture_contracts.py compare` is the check; a
-  structural diff (added / removed / retyped key) is a failure, not a surprise.
+  module. Callers must not learn about SQLAlchemy rows. Models are extended with
+  every key writers store, so `model_validate` drops nothing (Phase 3, D24).
+- **API response shapes: no dropped or retyped keys.** Additive keys are allowed
+  only when declared by name at step 6 (per capture, per key, in the report).
+  `scripts/capture_contracts.py compare` is the check; the existing baselines
+  keep catching drops and retypes. An undeclared added key, any removed key and
+  any retyped key are failures, not surprises. (Amended 2026-11-28, Phase 3 D24.)
 - **Secret material never rides on a returned DTO.** `password_hash` /
   `invite_token` are columns, not model fields; credential checks use a separate
   secret-returning repository method.

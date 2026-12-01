@@ -5,6 +5,10 @@ import uuid
 import secrets
 from datetime import datetime, timezone, timedelta
 
+from db.session import get_sessionmaker
+from repositories.accounts import AccountsRepository
+from repositories.deals import DealsRepository
+
 logger = logging.getLogger(__name__)
 
 ZOHO_CLIENT_ID = os.environ.get("ZOHO_CLIENT_ID", "")
@@ -248,22 +252,25 @@ class ZohoService:
                 "account_manager_email": manager_email,
                 "account_manager_zoho_id": manager_id,
             }
-            existing = await db.accounts.find_one({"zoho_account_id": zoho_id}, {"_id": 0})
-            if existing:
-                await db.accounts.update_one(
-                    {"zoho_account_id": zoho_id},
-                    {"$set": {k: v for k, v in doc.items() if v is not None}},
-                )
-                updated += 1
-            else:
-                await db.accounts.insert_one({
-                    "account_id": f"acc_{uuid.uuid4().hex[:12]}",
-                    **doc,
-                    "qbo_customer_id": None,
-                    "source": "zoho",  # Mark as synced from Zoho
-                    "created_at": datetime.now(timezone.utc),
-                })
-                synced += 1
+            # Phase 3a: accounts live in Postgres. One commit per record, as each
+            # Mongo write was independent (a later failure keeps earlier records).
+            async with get_sessionmaker()() as pg:
+                accounts_repo = AccountsRepository(pg)
+                existing = await accounts_repo.get_account_by_zoho_id(zoho_id)
+                if existing:
+                    await accounts_repo.update_account_by_zoho_id(
+                        zoho_id, {k: v for k, v in doc.items() if v is not None})
+                    updated += 1
+                else:
+                    await accounts_repo.create_account({
+                        "account_id": f"acc_{uuid.uuid4().hex[:12]}",
+                        **doc,
+                        "qbo_customer_id": None,
+                        "source": "zoho",  # Mark as synced from Zoho
+                        "created_at": datetime.now(timezone.utc),
+                    })
+                    synced += 1
+                await pg.commit()
         logger.info(f"Accounts sync: {synced} new, {updated} updated (total from Zoho: {len(accounts)})")
         return synced, updated
 
@@ -281,126 +288,129 @@ class ZohoService:
         closed_won_ids = []  # Track Closed Won deals for enrichment
 
         for deal in deals:
-            zoho_deal_id = deal["id"]
-            # Find matching account in local DB
-            account_name_raw = deal.get("Account_Name", {})
-            if isinstance(account_name_raw, dict):
-                account_name = account_name_raw.get("name", "")
-                account_zoho_id = account_name_raw.get("id", "")
-            else:
-                account_name = str(account_name_raw) if account_name_raw else ""
-                account_zoho_id = ""
+            # Phase 3a: accounts/deals live in Postgres. One session + commit per
+            # Zoho record, as each Mongo write was independent.
+            async with get_sessionmaker()() as pg:
+                accounts_repo = AccountsRepository(pg)
+                deals_repo = DealsRepository(pg)
+                zoho_deal_id = deal["id"]
+                # Find matching account in local DB
+                account_name_raw = deal.get("Account_Name", {})
+                if isinstance(account_name_raw, dict):
+                    account_name = account_name_raw.get("name", "")
+                    account_zoho_id = account_name_raw.get("id", "")
+                else:
+                    account_name = str(account_name_raw) if account_name_raw else ""
+                    account_zoho_id = ""
 
-            # Look up account by zoho_account_id first, then by name
-            account = None
-            if account_zoho_id:
-                account = await db.accounts.find_one({"zoho_account_id": account_zoho_id}, {"_id": 0, "account_id": 1})
-            if not account and account_name:
-                account = await db.accounts.find_one({"name": account_name}, {"_id": 0, "account_id": 1})
+                # Look up account by zoho_account_id first, then by name
+                account = None
+                if account_zoho_id:
+                    account = await accounts_repo.get_account_by_zoho_id(account_zoho_id)
+                if not account and account_name:
+                    account = await accounts_repo.get_account_by_name(account_name)
 
-            # Auto-create account if it doesn't exist in AEGISAXIOM
-            if not account and account_name:
-                new_account_id = f"acc_{uuid.uuid4().hex[:12]}"
-                await db.accounts.insert_one({
-                    "account_id": new_account_id,
-                    "name": account_name,
-                    "account_type": "company",
-                    "email": None,
-                    "phone": None,
-                    "website": None,
-                    "industry": None,
-                    "zoho_account_id": account_zoho_id or None,
-                    "account_owner_name": "",
-                    "account_owner_email": "",
-                    "account_manager_name": "",
-                    "account_manager_email": "",
-                    "qbo_customer_id": None,
-                    "source": "zoho",
-                    "created_at": datetime.now(timezone.utc),
-                })
-                account_id = new_account_id
-                accounts_created += 1
-                logger.info(f"Auto-created account '{account_name}' during deal sync")
-            else:
-                account_id = account["account_id"] if account else None
+                # Auto-create account if it doesn't exist in AEGISAXIOM
+                if not account and account_name:
+                    new_account_id = f"acc_{uuid.uuid4().hex[:12]}"
+                    await accounts_repo.create_account({
+                        "account_id": new_account_id,
+                        "name": account_name,
+                        "account_type": "company",
+                        "email": None,
+                        "phone": None,
+                        "website": None,
+                        "industry": None,
+                        "zoho_account_id": account_zoho_id or None,
+                        "account_owner_name": "",
+                        "account_owner_email": "",
+                        "account_manager_name": "",
+                        "account_manager_email": "",
+                        "qbo_customer_id": None,
+                        "source": "zoho",
+                        "created_at": datetime.now(timezone.utc),
+                    })
+                    account_id = new_account_id
+                    accounts_created += 1
+                    logger.info(f"Auto-created account '{account_name}' during deal sync")
+                else:
+                    account_id = account.account_id if account else None
 
-            stage_map = {
-                "Qualification": "Qualification",
-                "Needs Analysis": "Qualification",
-                "Value Proposition": "Proposal",
-                "Id. Decision Makers": "Proposal",
-                "Perception Analysis": "Proposal",
-                "Proposal/Price Quote": "Proposal",
-                "Negotiation/Review": "Negotiation",
-                "Closed Won": "Closed Won",
-                "Closed Lost": "Closed Lost",
-            }
-            stage = stage_map.get(deal.get("Stage", ""), deal.get("Stage", "Prospecting"))
+                stage_map = {
+                    "Qualification": "Qualification",
+                    "Needs Analysis": "Qualification",
+                    "Value Proposition": "Proposal",
+                    "Id. Decision Makers": "Proposal",
+                    "Perception Analysis": "Proposal",
+                    "Proposal/Price Quote": "Proposal",
+                    "Negotiation/Review": "Negotiation",
+                    "Closed Won": "Closed Won",
+                    "Closed Lost": "Closed Lost",
+                }
+                stage = stage_map.get(deal.get("Stage", ""), deal.get("Stage", "Prospecting"))
 
-            # Resolve Deal Owner
-            owner = deal.get("Owner") or {}
-            owner_name = owner.get("name", "") if isinstance(owner, dict) else ""
-            owner_id = owner.get("id", "") if isinstance(owner, dict) else ""
-            owner_email = users_map.get(owner_id, "") if owner_id else ""
+                # Resolve Deal Owner
+                owner = deal.get("Owner") or {}
+                owner_name = owner.get("name", "") if isinstance(owner, dict) else ""
+                owner_id = owner.get("id", "") if isinstance(owner, dict) else ""
+                owner_email = users_map.get(owner_id, "") if owner_id else ""
 
-            # Resolve Agents of Record (Referral_Partner lookup)
-            agent_ref = deal.get("Referral_Partner") or {}
-            agent_of_record_name = agent_ref.get("name", "") if isinstance(agent_ref, dict) else ""
-            agent_of_record_id = agent_ref.get("id", "") if isinstance(agent_ref, dict) else ""
+                # Resolve Agents of Record (Referral_Partner lookup)
+                agent_ref = deal.get("Referral_Partner") or {}
+                agent_of_record_name = agent_ref.get("name", "") if isinstance(agent_ref, dict) else ""
+                agent_of_record_id = agent_ref.get("id", "") if isinstance(agent_ref, dict) else ""
 
-            existing = await db.deals.find_one({"zoho_deal_id": zoho_deal_id}, {"_id": 0})
-            
-            # Extract deal type checkboxes from Zoho
-            deal_types = []
-            if deal.get("Field_Services"):
-                deal_types.append("field_services")
-            if deal.get("Professional_Services1"):
-                deal_types.append("professional_services")
-            if deal.get("Referral_Solution"):
-                deal_types.append("referral_mrr")
-            if deal.get("Wholesale_Solution_MRR"):
-                deal_types.append("wholesale_mrr")
-            
-            update_doc = {
-                "stage": stage,
-                "amount": deal.get("Amount") or 0,
-                "account_name": account_name,
-                "account_id": account_id or "",
-                "deal_owner_name": owner_name,
-                "deal_owner_email": owner_email,
-                "deal_owner_zoho_id": owner_id,
-                "agent_of_record_name": agent_of_record_name,
-                "agent_of_record_id": agent_of_record_id,
-                "deal_types": deal_types,  # Line of Business: checkbox fields from Zoho
-                "description": deal.get("Description") or "",
-            }
+                existing = await deals_repo.get_deal_by_zoho_id(zoho_deal_id)
+                
+                # Extract deal type checkboxes from Zoho
+                deal_types = []
+                if deal.get("Field_Services"):
+                    deal_types.append("field_services")
+                if deal.get("Professional_Services1"):
+                    deal_types.append("professional_services")
+                if deal.get("Referral_Solution"):
+                    deal_types.append("referral_mrr")
+                if deal.get("Wholesale_Solution_MRR"):
+                    deal_types.append("wholesale_mrr")
+                
+                update_doc = {
+                    "stage": stage,
+                    "amount": deal.get("Amount") or 0,
+                    "account_name": account_name,
+                    "account_id": account_id or None,  # D41: NULL, not ""
+                    "deal_owner_name": owner_name,
+                    "deal_owner_email": owner_email,
+                    "deal_owner_zoho_id": owner_id,
+                    "agent_of_record_name": agent_of_record_name,
+                    "agent_of_record_id": agent_of_record_id,
+                    "deal_types": deal_types,  # Line of Business: checkbox fields from Zoho
+                    "description": deal.get("Description") or "",
+                }
 
-            if existing:
-                await db.deals.update_one(
-                    {"zoho_deal_id": zoho_deal_id},
-                    {"$set": update_doc},
-                )
-                updated += 1
-                if stage == "Closed Won":
-                    closed_won_ids.append((existing.get("deal_id", ""), zoho_deal_id))
-            else:
-                deal_id = f"deal_{uuid.uuid4().hex[:12]}"
-                await db.deals.insert_one({
-                    "deal_id": deal_id,
-                    "name": deal.get("Deal_Name", "Untitled Deal"),
-                    **update_doc,
-                    "close_date": str(deal.get("Close_Date", "")) if deal.get("Close_Date") else None,
-                    "deal_owner_id": owner_id or "zoho_sync",
-                    "assigned_sales_rep_id": None,
-                    "assigned_agent_id": None,
-                    "probability": int(deal.get("Probability", 0) or 0),
-                    "zoho_deal_id": zoho_deal_id,
-                    "source": "zoho",
-                    "created_at": datetime.now(timezone.utc),
-                })
-                synced += 1
-                if stage == "Closed Won":
-                    closed_won_ids.append((deal_id, zoho_deal_id))
+                if existing:
+                    await deals_repo.update_deal_by_zoho_id(zoho_deal_id, update_doc)
+                    updated += 1
+                    if stage == "Closed Won":
+                        closed_won_ids.append((existing.deal_id, zoho_deal_id))
+                else:
+                    deal_id = f"deal_{uuid.uuid4().hex[:12]}"
+                    await deals_repo.create_deal({
+                        "deal_id": deal_id,
+                        "name": deal.get("Deal_Name", "Untitled Deal"),
+                        **update_doc,
+                        "close_date": str(deal.get("Close_Date", "")) if deal.get("Close_Date") else None,
+                        "deal_owner_id": owner_id or "zoho_sync",
+                        "assigned_sales_rep_id": None,
+                        "assigned_agent_id": None,
+                        "probability": int(deal.get("Probability", 0) or 0),
+                        "zoho_deal_id": zoho_deal_id,
+                        "source": "zoho",
+                        "created_at": datetime.now(timezone.utc),
+                    })
+                    synced += 1
+                    if stage == "Closed Won":
+                        closed_won_ids.append((deal_id, zoho_deal_id))
+                await pg.commit()
 
         # Enrich Closed Won deals with Notes, Attachments, PandaDoc links
         if closed_won_ids:
@@ -510,10 +520,9 @@ class ZohoService:
                     # Update the deal with enrichment data
                     if enrichment:
                         enrichment["enriched_at"] = datetime.now(timezone.utc)
-                        await db.deals.update_one(
-                            {"deal_id": local_deal_id},
-                            {"$set": enrichment},
-                        )
+                        async with get_sessionmaker()() as pg:
+                            await DealsRepository(pg).update_deal(local_deal_id, enrichment)
+                            await pg.commit()
                         enriched += 1
 
                     # Refresh token periodically (every 50 deals)
@@ -718,11 +727,11 @@ class ZohoService:
         operation = payload.get("operation")
         module = payload.get("module")
         if module == "Deals":
-            for deal_id in payload.get("ids", []):
-                await db.deals.update_one(
-                    {"zoho_deal_id": deal_id},
-                    {"$set": {"zoho_synced_at": datetime.now(timezone.utc)}},
-                )
+            async with get_sessionmaker()() as pg:
+                deals_repo = DealsRepository(pg)
+                for deal_id in payload.get("ids", []):
+                    await deals_repo.mark_zoho_synced(deal_id, datetime.now(timezone.utc))
+                await pg.commit()
         logger.info(f"Processed Zoho webhook: {operation} on {module}")
 
     # ──────────────────────────────────────────────

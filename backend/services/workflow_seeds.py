@@ -101,86 +101,14 @@ SYSTEM_WORKFLOWS = [
         "priority": 9,
     },
 
-    # ── SOW Auto-Status Transitions ────────────────────────────────────
-    # Previously hardcoded in routes/solutions_design.py lines 745-751.
-    # Auto-sets SOW status to "blocked" when critical blockers exist,
-    # or "in_progress" when resources are assigned and no blockers.
-    {
-        "rule_id": "sys_sow_auto_blocked",
-        "name": "Auto-Block SOW on Critical Blockers",
-        "description": (
-            "Automatically sets SOW status to 'blocked' when critical "
-            "blockers are detected (missing contractor, negative margin)."
-        ),
-        "module": "sales_ops",
-        "trigger": {
-            "type": "record_action",
-            "action": "updated",
-        },
-        "condition_logic": "AND",
-        "conditions": [
-            {
-                "field": "has_critical_blockers",
-                "operator": "is_true",
-                "value": None,
-                "value_type": "boolean",
-            },
-        ],
-        "instant_actions": [
-            {
-                "type": "update_field",
-                "module": "sales_ops",
-                "field": "status",
-                "value": "blocked",
-            },
-        ],
-        "scheduled_actions": [],
-        "priority": 10,
-    },
-    {
-        "rule_id": "sys_sow_auto_in_progress",
-        "name": "Auto-Start SOW When Resources Assigned",
-        "description": (
-            "Automatically transitions SOW from 'not_started' to 'in_progress' "
-            "when resources are assigned and no critical blockers exist."
-        ),
-        "module": "sales_ops",
-        "trigger": {
-            "type": "record_action",
-            "action": "updated",
-        },
-        "condition_logic": "AND",
-        "conditions": [
-            {
-                "field": "has_critical_blockers",
-                "operator": "is_false",
-                "value": None,
-                "value_type": "boolean",
-            },
-            {
-                "field": "resource_count",
-                "operator": "greater_than",
-                "value": 0,
-                "value_type": "number",
-            },
-            {
-                "field": "status",
-                "operator": "equals",
-                "value": "not_started",
-                "value_type": "string",
-            },
-        ],
-        "instant_actions": [
-            {
-                "type": "update_field",
-                "module": "sales_ops",
-                "field": "status",
-                "value": "in_progress",
-            },
-        ],
-        "scheduled_actions": [],
-        "priority": 8,
-    },
+    # ── SOW Auto-Status Transitions: RETIRED (Phase 3 D20/D23, 2026-11-28) ──
+    # The two SOW auto-status rules (RETIRED_SYSTEM_WORKFLOW_IDS) never worked: their
+    # update_field actions target module `sales_ops`, which resolves to
+    # `proposals` by import order (routes/proposals.py registers it after
+    # routes/solutions_design.py). Definitions removed here, and stored rows
+    # deleted on every seed (RETIRED_SYSTEM_WORKFLOW_IDS). If SOW status
+    # automation is wanted, build it in Phase 3b as explicit code against the
+    # SOW repository.
 
     # ── Project Health Thresholds ──────────────────────────────────────
     # Previously hardcoded in routes/project_health_automation.py lines 44-76.
@@ -363,12 +291,24 @@ SYSTEM_WORKFLOWS = [
 ]
 
 
+# Retired system rules (Phase 3 D20/D23): removed from SYSTEM_WORKFLOWS AND
+# deleted from the stored rules on every seed, so neither a boot nor an old row
+# can restore them.
+RETIRED_SYSTEM_WORKFLOW_IDS = ("sys_sow_auto_blocked", "sys_sow_auto_in_progress")
+
+
 async def seed_system_workflows(db):
     """
     Seed all system workflow rules.  Idempotent — upserts by rule_id.
     Preserves the user's ``enabled`` setting on existing rules.
     """
     try:
+        retired = await db.workflow_rules.delete_many(
+            {"rule_id": {"$in": list(RETIRED_SYSTEM_WORKFLOW_IDS)}, "is_system": True}
+        )
+        if retired.deleted_count:
+            logger.info(f"Workflow Engine: deleted {retired.deleted_count} retired system rule(s) "
+                        f"{list(RETIRED_SYSTEM_WORKFLOW_IDS)}")
         seeded = 0
         updated = 0
 

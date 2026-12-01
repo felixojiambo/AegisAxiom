@@ -12,6 +12,19 @@
     {"name": "permissions",           "phase": "2b", "repository": "repositories/permissions.py"},
     {"name": "policies",              "phase": "2b", "repository": "repositories/policies.py"},
     {"name": "policy_targets",        "phase": "2b", "repository": "repositories/policies.py"},
-    {"name": "audit_logs",            "phase": "2b", "repository": "repositories/audit.py"}
+    {"name": "audit_logs",            "phase": "2b", "repository": "repositories/audit.py"},
+    {"name": "accounts",              "phase": "3a", "repository": "repositories/accounts.py"},
+    {"name": "contacts",              "phase": "3a", "repository": "repositories/contacts.py"},
+    {"name": "deals",                 "phase": "3a", "repository": "repositories/deals.py"},
+    {"name": "opportunities",         "phase": "3a", "repository": "repositories/opportunities.py"},
+    {"name": "opportunity_counters",  "phase": "3a", "repository": "repositories/opportunities.py"},
+    {"name": "commissions",           "phase": "3a", "repository": "repositories/commissions.py"},
+    {"name": "commission_templates",  "phase": "3a", "repository": "repositories/commissions.py"},
+    {"name": "products",              "phase": "3a", "repository": "repositories/products.py"},
+    {"name": "distributors",          "phase": "3a", "repository": "repositories/distributors.py"},
+    {"name": "dashboards",            "phase": "3a", "repository": "repositories/dashboards.py"},
+    {"name": "default_resource_types", "phase": "3a", "repository": "repositories/resource_types.py"},
+    {"name": "partner_applications",  "phase": "3a", "repository": "repositories/partner_applications.py"},
+    {"name": "sow_milestone_templates", "phase": "3a", "repository": "repositories/sow_milestone_templates.py"}
   ]
 }

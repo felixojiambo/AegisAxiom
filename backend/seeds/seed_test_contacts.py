@@ -11,7 +11,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from database import init, get_db
+from repositories.accounts import AccountsRepository
+from repositories.contacts import ContactsRepository
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -84,21 +85,26 @@ ACCOUNT_MAPPING = {
 
 
 async def seed_test_contacts():
-    """Create fictional character contacts for test accounts."""
-    db = get_db()
+    """Create fictional character contacts for test accounts (Postgres, Phase 3a)."""
+    from db.session import get_sessionmaker
+    async with get_sessionmaker()() as _pg:
+        async with _pg.begin():
+            await _seed_test_contacts(_pg)
+
+
+async def _seed_test_contacts(pg):
+    contacts_repo = ContactsRepository(pg)
     
     # Delete existing test contacts from seed
-    existing = await db.contacts.count_documents({"is_test_data": True, "source": "seed"})
+    existing = await contacts_repo.count_seed_contacts()
     if existing > 0:
         print(f"⚠️  Found {existing} existing seed test contacts. Deleting...")
-        result = await db.contacts.delete_many({"is_test_data": True, "source": "seed"})
-        print(f"✓ Deleted {result.deleted_count} seed contacts")
+        deleted = await contacts_repo.delete_seed_contacts()
+        print(f"✓ Deleted {deleted} seed contacts")
     
     # Get all test accounts
-    accounts = await db.accounts.find(
-        {"is_test_data": True},
-        {"_id": 0, "account_id": 1, "name": 1}
-    ).to_list(100)
+    accounts = [{"account_id": a.account_id, "name": a.name}
+                for a in await AccountsRepository(pg).list_test_accounts(limit=100)]
     
     if not accounts:
         print("❌ No test accounts found. Please seed accounts first.")
@@ -173,7 +179,7 @@ async def seed_test_contacts():
     
     # Insert all contacts
     if contacts:
-        await db.contacts.insert_many(contacts)
+        await contacts_repo.create_contacts(contacts)
         print(f"\n✅ Created {len(contacts)} fictional character contacts")
     
     # Print summary by universe
@@ -193,5 +199,4 @@ async def seed_test_contacts():
 
 
 if __name__ == "__main__":
-    init(os.environ["MONGO_URL"], os.environ["DB_NAME"])
     asyncio.run(seed_test_contacts())

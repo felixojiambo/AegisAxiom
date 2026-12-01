@@ -13,6 +13,9 @@ import uuid
 from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
 from db.session import get_session
+from repositories.distributors import DistributorsRepository
+from repositories.opportunities import OpportunitiesRepository
+from repositories.products import ProductsRepository
 from repositories.users import UserRepository
 from auth_helper import get_current_user, has_perm
 from models import (
@@ -62,14 +65,14 @@ def _apply_soft_delete_filter(filt: dict) -> dict:
 async def _denormalise_names(db, pg, doc: dict) -> dict:
     """Attach distributor_name / product_name / opportunity_name / assigned_to_name."""
     if doc.get("distributor_id"):
-        dist = await db.distributors.find_one({"distributor_id": doc["distributor_id"]}, {"name": 1, "_id": 0})
-        doc["distributor_name"] = dist.get("name") if dist else None
+        dist = await DistributorsRepository(pg).get_distributor(doc["distributor_id"])
+        doc["distributor_name"] = dist.name if dist else None
     if doc.get("product_id"):
-        prod = await db.products.find_one({"product_id": doc["product_id"]}, {"name": 1, "_id": 0})
-        doc["product_name"] = prod.get("name") if prod else None
+        prod = await ProductsRepository(pg).get_product(doc["product_id"])
+        doc["product_name"] = prod.name if prod else None
     if doc.get("opportunity_id"):
-        opp = await db.opportunities.find_one({"opportunity_id": doc["opportunity_id"]}, {"name": 1, "_id": 0})
-        doc["opportunity_name"] = opp.get("name") if opp else None
+        opp = await OpportunitiesRepository(pg).get_opportunity(doc["opportunity_id"], include_deleted=True)
+        doc["opportunity_name"] = opp.name if opp else None
     if doc.get("assigned_to"):
         user = await UserRepository(pg).get_user_by_id(doc["assigned_to"])
         doc["assigned_to_name"] = user.name if user else None
@@ -79,22 +82,18 @@ async def _denormalise_names(db, pg, doc: dict) -> dict:
 async def _validate_refs(db, pg, data) -> None:
     """Soft-reference checks — 400 for invalid FKs."""
     if data.opportunity_id:
-        opp = await db.opportunities.find_one(
-            {"opportunity_id": data.opportunity_id, "deleted_at": None}, {"_id": 1},
-        )
+        opp = await OpportunitiesRepository(pg).get_opportunity(data.opportunity_id)  # live only (deleted_at IS NULL)
         if not opp:
             raise HTTPException(status_code=404, detail="Opportunity not found")
 
     if getattr(data, "distributor_id", None):
-        dist = await db.distributors.find_one(
-            {"distributor_id": data.distributor_id, "status": "active", "deleted_at": None},
-            {"_id": 1},
-        )
+        # deleted_at has no distributor writer, so that filter was a no-op (D33(1)).
+        dist = await DistributorsRepository(pg).get_distributor(data.distributor_id, status="active")
         if not dist:
             raise HTTPException(status_code=404, detail="Distributor not found")
 
     if getattr(data, "product_id", None):
-        prod = await db.products.find_one({"product_id": data.product_id}, {"_id": 1})
+        prod = await ProductsRepository(pg).get_product(data.product_id)
         if not prod:
             raise HTTPException(status_code=404, detail="Product not found")
 
@@ -159,30 +158,14 @@ async def list_requests(
     opportunity_ids = {d["opportunity_id"] for d in docs if d.get("opportunity_id")}
     assignee_ids = {d["assigned_to"] for d in docs if d.get("assigned_to")}
 
-    dist_map = {
-        d["distributor_id"]: d.get("name")
-        async for d in db.distributors.find(
-            {
-                "distributor_id": {"$in": list(distributor_ids)},
-                "status": "active",
-                "deleted_at": None,
-            },
-            {"distributor_id": 1, "name": 1, "_id": 0},
-        )
-    } if distributor_ids else {}
+    dist_map = await DistributorsRepository(pg).get_distributor_names(distributor_ids, status="active")
     prod_map = {
-        d["product_id"]: d.get("name")
-        async for d in db.products.find(
-            {"product_id": {"$in": list(product_ids)}},
-            {"product_id": 1, "name": 1, "_id": 0},
-        )
+        p.product_id: p.name
+        for p in await ProductsRepository(pg).get_products_by_ids(list(product_ids))
     } if product_ids else {}
     opp_map = {
-        d["opportunity_id"]: d.get("name")
-        async for d in db.opportunities.find(
-            {"opportunity_id": {"$in": list(opportunity_ids)}},
-            {"opportunity_id": 1, "name": 1, "_id": 0},
-        )
+        o.opportunity_id: o.name
+        for o in await OpportunitiesRepository(pg).get_opportunities_by_ids(list(opportunity_ids), include_deleted=True)
     } if opportunity_ids else {}
     user_map = {
         u.user_id: u.name
@@ -336,14 +319,12 @@ async def update_request(
 
     # Validate any new refs (Pydantic won't call _validate_refs for us here).
     if data.distributor_id:
-        dist = await db.distributors.find_one(
-            {"distributor_id": data.distributor_id, "status": "active", "deleted_at": None},
-            {"_id": 1},
-        )
+        # deleted_at has no distributor writer, so that filter was a no-op (D33(1)).
+        dist = await DistributorsRepository(pg).get_distributor(data.distributor_id, status="active")
         if not dist:
             raise HTTPException(status_code=404, detail="Distributor not found")
     if data.product_id:
-        prod = await db.products.find_one({"product_id": data.product_id}, {"_id": 1})
+        prod = await ProductsRepository(pg).get_product(data.product_id)
         if not prod:
             raise HTTPException(status_code=404, detail="Product not found")
     if data.assigned_to:

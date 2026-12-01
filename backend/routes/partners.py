@@ -1,10 +1,13 @@
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from datetime import datetime, timezone
 import uuid
 
-from database import get_db
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from db.session import get_session
 from models import PartnerApplicationCreate
 from rate_limiter import limiter
+from repositories.partner_applications import PartnerApplicationsRepository
 from services.field_registry import register_fields, register_module_events, register_module_config
 
 router = APIRouter()
@@ -21,10 +24,11 @@ register_fields("partners", "partner_application", [
 
 @router.post("/apply")
 @limiter.limit("3/hour")  # SECURITY FIX H-4: Add rate limiting to prevent application spam
-async def apply_partner(data: PartnerApplicationCreate, request: Request):
-    db = get_db()
-    existing = await db.partner_applications.find_one({"email": data.email.lower()}, {"_id": 0})
-    if existing:
+async def apply_partner(data: PartnerApplicationCreate, request: Request,
+                        pg: AsyncSession = Depends(get_session)):
+    # Phase 3a (D2): Postgres via PartnerApplicationsRepository.
+    repo = PartnerApplicationsRepository(pg)
+    if await repo.get_application_by_email(data.email.lower()):
         raise HTTPException(status_code=400, detail="Application already submitted for this email")
     app_id = f"app_{uuid.uuid4().hex[:12]}"
     doc = {
@@ -37,5 +41,5 @@ async def apply_partner(data: PartnerApplicationCreate, request: Request):
         "reviewed_by": None,
         "notes": None,
     }
-    await db.partner_applications.insert_one(doc)
+    await repo.create_application(doc)
     return {"message": "Application submitted successfully", "application_id": app_id}

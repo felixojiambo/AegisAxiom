@@ -33,9 +33,12 @@ from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, EmailStr, Field, HttpUrl
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from auth_helper import get_current_user, has_perm
 from database import get_db
+from db.session import get_session
+from repositories.opportunities import OpportunitiesRepository
 from middleware.ai_authz import require_ai_permission
 from models import (
     MarkClientSentRequest,
@@ -270,14 +273,16 @@ register_fields("sales_ops", "proposal", [
 # ---------------------------------------------------------------------------
 
 
-async def _require_opportunity(db, opportunity_id: str) -> dict:
-    """Fetch and existence-check the parent opportunity."""
-    opp = await db.opportunities.find_one(
-        {"opportunity_id": opportunity_id}, {"_id": 0}
-    )
+async def _require_opportunity(pg: AsyncSession, opportunity_id: str) -> dict:
+    """Fetch and existence-check the parent opportunity.
+
+    Stored keys only (``exclude_none``), as the Mongo document was: the proposal
+    generators read it with ``.get(k, default)``.
+    """
+    opp = await OpportunitiesRepository(pg).get_opportunity(opportunity_id, include_deleted=True)
     if not opp:
         raise HTTPException(status_code=404, detail="Opportunity not found")
-    return opp
+    return opp.model_dump(exclude_none=True)
 
 
 async def _resolve_eligible_sows(
@@ -444,6 +449,7 @@ async def create_proposal(
     opportunity_id: str,
     body: ProposalCreate,
     db=Depends(get_db),
+    pg: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
 ) -> Proposal:
     """Create a draft proposal anchored to one or more eligible SOWs.
@@ -469,7 +475,7 @@ async def create_proposal(
     # L4. Reject a non allowlisted hostname before any DB write.
     _assert_allowed_doc_url(body.google_doc_url)
 
-    opp = await _require_opportunity(db, opportunity_id)
+    opp = await _require_opportunity(pg, opportunity_id)
     sows = await _resolve_eligible_sows(db, opportunity_id, body.sow_ids)
 
     generated = generate_proposal_content(opp, sows)
@@ -545,6 +551,7 @@ async def create_proposal(
 async def list_proposals_for_opportunity(
     opportunity_id: str,
     db=Depends(get_db),
+    pg: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
 ) -> dict[str, Any]:
     """List every proposal attached to an opportunity, newest first.
@@ -556,7 +563,7 @@ async def list_proposals_for_opportunity(
     if not has_perm(current_user, "sales_ops.proposal.view"):
         raise HTTPException(status_code=403, detail="sales_ops.proposal.view permission required")
 
-    await _require_opportunity(db, opportunity_id)
+    await _require_opportunity(pg, opportunity_id)
 
     items = (
         await db.proposals.find({"opportunity_id": opportunity_id}, {"_id": 0})
@@ -591,6 +598,7 @@ async def get_proposal(
 async def download_proposal_pdf(
     proposal_id: str,
     db=Depends(get_db),
+    pg: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
 ):
     """Render the proposal to a PDF using its existing generated
@@ -619,9 +627,8 @@ async def download_proposal_pdf(
 
     opportunity = None
     if proposal.get("opportunity_id"):
-        opportunity = await db.opportunities.find_one(
-            {"opportunity_id": proposal["opportunity_id"]}, {"_id": 0},
-        )
+        _opp = await OpportunitiesRepository(pg).get_opportunity(proposal["opportunity_id"], include_deleted=True)
+        opportunity = _opp.model_dump(exclude_none=True) if _opp else None
 
     sow_ids = list(proposal.get("sow_ids") or [])
     sows: list[dict] = []
@@ -673,6 +680,7 @@ async def send_proposal_email_route(
     proposal_id: str,
     body: ProposalSendEmailRequest,
     db=Depends(get_db),
+    pg: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
 ) -> dict[str, Any]:
     """Customer-facing proposal email send.
@@ -737,9 +745,8 @@ async def send_proposal_email_route(
 
     opportunity = None
     if proposal.get("opportunity_id"):
-        opportunity = await db.opportunities.find_one(
-            {"opportunity_id": proposal["opportunity_id"]}, {"_id": 0},
-        )
+        _opp = await OpportunitiesRepository(pg).get_opportunity(proposal["opportunity_id"], include_deleted=True)
+        opportunity = _opp.model_dump(exclude_none=True) if _opp else None
 
     sow_ids = list(proposal.get("sow_ids") or [])
     sows: list[dict] = []
@@ -1064,6 +1071,7 @@ async def update_proposal(
 async def regenerate_proposal(
     proposal_id: str,
     db=Depends(get_db),
+    pg: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
 ) -> dict[str, Any]:
     """Rebuild a proposal's content from the latest SOW data.
@@ -1109,7 +1117,7 @@ async def regenerate_proposal(
             ),
         )
 
-    opp = await _require_opportunity(db, existing["opportunity_id"])
+    opp = await _require_opportunity(pg, existing["opportunity_id"])
     sows = await _resolve_eligible_sows(db, existing["opportunity_id"], existing.get("sow_ids") or [])
     generated = generate_proposal_content(opp, sows)
 
@@ -1280,7 +1288,7 @@ _HANDOFF_NOTIFICATION_BODY = (
 _CLIENT_SENT_STAGE_ADVANCE_FROM = frozenset({"proposal_development", "scoping_complete"})
 
 
-async def _resolve_handoff_recipients(db, opportunity_id: str | None) -> list[str]:
+async def _resolve_handoff_recipients(pg: AsyncSession, opportunity_id: str | None) -> list[str]:
     """Return the internal Sales user ids to notify on handoff.
 
     Resolves the opportunity owner and the assigned Sales Ops user.
@@ -1291,10 +1299,8 @@ async def _resolve_handoff_recipients(db, opportunity_id: str | None) -> list[st
     """
     if not opportunity_id:
         return []
-    opp = await db.opportunities.find_one(
-        {"opportunity_id": opportunity_id},
-        {"_id": 0, "opportunity_owner_id": 1, "assigned_sales_ops_id": 1},
-    )
+    _opp = await OpportunitiesRepository(pg).get_opportunity(opportunity_id, include_deleted=True)
+    opp = _opp.model_dump(exclude_none=True) if _opp else None
     if not opp:
         return []
     seen: set[str] = set()
@@ -1358,6 +1364,7 @@ async def send_proposal(
     proposal_id: str,
     body: ProposalSendRequest,
     db=Depends(get_db),
+    pg: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
 ) -> dict[str, Any]:
     """Hand off the proposal to Sales. Internal handoff only.
@@ -1458,7 +1465,7 @@ async def send_proposal(
     )
 
     opportunity_id = existing.get("opportunity_id")
-    recipients = await _resolve_handoff_recipients(db, opportunity_id)
+    recipients = await _resolve_handoff_recipients(pg, opportunity_id)
     await _write_handoff_notifications(db, recipients, proposal_id, opportunity_id)
 
     # Audit. The internal handoff to Sales is the moment that matters
@@ -1502,6 +1509,7 @@ async def mark_proposal_client_sent(
     proposal_id: str,
     body: MarkClientSentRequest,
     db=Depends(get_db),
+    pg: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
 ) -> dict[str, Any]:
     """Sales records that the client-facing delivery happened.
@@ -1566,17 +1574,13 @@ async def mark_proposal_client_sent(
     opportunity_id = existing.get("opportunity_id")
     stage_advanced = False
     if opportunity_id:
-        opp = await db.opportunities.find_one(
-            {"opportunity_id": opportunity_id},
-            {"_id": 0, "stage": 1},
-        )
-        current_stage = (opp or {}).get("stage")
+        opps = OpportunitiesRepository(pg)
+        opp = await opps.get_opportunity(opportunity_id, include_deleted=True)
+        current_stage = opp.stage if opp else None
         if current_stage in _CLIENT_SENT_STAGE_ADVANCE_FROM:
-            advance_result = await db.opportunities.update_one(
-                {"opportunity_id": opportunity_id, "stage": current_stage},
-                {"$set": {"stage": "proposal_sent", "updated_at": now}},
-            )
-            stage_advanced = bool(advance_result.modified_count)
+            # CAS on the current stage (Mongo: update_one gated on stage).
+            stage_advanced = await opps.set_stage(
+                opportunity_id, "proposal_sent", expected_stage=current_stage, at=now)
 
     logger.info(
         "Proposal %s marked client sent by %s stage_advanced=%s",

@@ -7,8 +7,13 @@ from pydantic import BaseModel
 from typing import List, Optional
 from datetime import datetime, timezone
 from uuid import uuid4
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from .auth import get_current_user
-from database import get_db
+from db.session import get_session
+from repositories.distributors import DistributorsRepository
+from repositories.products import ProductsRepository
+from services.api_time import api_doc
 from services.ai.config import get_llm_key
 from services.field_registry import register_fields, register_module_events, register_module_config
 
@@ -77,138 +82,130 @@ class ProductBase(BaseModel):
     is_active: bool = True
 
 class Product(ProductBase):
+    """The STORED product (Phase 3 D24): every key any writer stores.
+
+    Contractor-created products (routes/sales_ops_procurement.py) are written
+    with ``msp_pricing``/``retail_pricing`` = None and no ``product_type``, so
+    those fields are Optional here only; ``ProductBase`` (the request body)
+    keeps its validation unchanged. ``created_at``/``updated_at`` stay strings,
+    as stored.
+    """
     product_id: str
     created_at: str
     updated_at: str
+    product_type: Optional[str] = None
+    retail_pricing: Optional[ProductPricing] = None
+    msp_pricing: Optional[ProductPricing] = None
+    # ---- Phase 3 D24: keys stored by writers but absent from the Mongo-era model ----
+    is_test_data: Optional[bool] = None
+    item_type: Optional[str] = None                    # contractor services
+    recurrency: Optional[str] = None
+    contractor_pricing: Optional[dict] = None
+    created_by_contractor_business_id: Optional[str] = None
+    created_by_contractor_business_name: Optional[str] = None
+    approval_status: Optional[str] = None              # procurement approval
+    approved_by: Optional[str] = None
+    approved_date: Optional[datetime] = None          # stored as a datetime (sales_ops_procurement.py:390)
 
 @router.get("/products")
 async def get_products(
     item_category: Optional[str] = None,
-    user: dict = Depends(get_current_user)
+    user: dict = Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session),
 ):
     """Get all active products, optionally filtered by item_category."""
-    db = get_db()
-    
-    query = {"is_active": True}
-    if item_category:
-        query["item_category"] = item_category
-    
-    products = await db.products.find(query, {"_id": 0}).to_list(500)
-    
-    return {"products": products}
+    products = await ProductsRepository(pg).list_active_products(
+        item_category=item_category or None, limit=500)
+    return {"products": [api_doc(p) for p in products]}
 
 @router.post("/products")
-async def create_product(product: ProductBase, user: dict = Depends(get_current_user)):
+async def create_product(product: ProductBase, user: dict = Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     """Create a new product (admin only)"""
-    db = get_db()
+    repo = ProductsRepository(pg)
 
     # Check admin permission
     if "*" not in (user.permissions or []) and "admin.products" not in (user.permissions or []):
         raise HTTPException(status_code=403, detail="Admin access required")
 
     # Check if product with same SKU exists
-    existing = await db.products.find_one({
-        "sku": product.sku,
-        "is_active": True
-    })
-
-    if existing:
+    if await repo.get_active_by_sku(product.sku):
         raise HTTPException(status_code=400, detail="Product with this SKU already exists")
 
     if product.distributor_id:
-        distributor = await db.distributors.find_one({"distributor_id": product.distributor_id}, {"_id": 0})
-        if not distributor:
+        if not await DistributorsRepository(pg).get_distributor(product.distributor_id):
             raise HTTPException(status_code=400, detail="Distributor not found")
-    
+
     product_id = f"prod_{uuid4().hex[:12]}"
     now = datetime.now(timezone.utc).isoformat()
-    
+
     product_doc = {
         "product_id": product_id,
         **product.model_dump(),
         "created_at": now,
         "updated_at": now
     }
-    
-    await db.products.insert_one(product_doc)
-    
+
+    await repo.create_product(product_doc)
+
     return {"product_id": product_id}
 
 @router.put("/products/{product_id}")
-async def update_product(product_id: str, product: ProductBase, user: dict = Depends(get_current_user)):
+async def update_product(product_id: str, product: ProductBase, user: dict = Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     """Update a product (admin only)"""
-    db = get_db()
-    
+    repo = ProductsRepository(pg)
+
     # Check admin permission
     if "*" not in (user.permissions or []) and "admin.products" not in (user.permissions or []):
         raise HTTPException(status_code=403, detail="Admin access required")
-    
-    existing = await db.products.find_one({"product_id": product_id}, {"_id": 0})
-    if not existing:
+
+    if not await repo.get_product(product_id):
         raise HTTPException(status_code=404, detail="Product not found")
-    
+
     # Check if SKU is taken by another product
-    sku_check = await db.products.find_one({
-        "sku": product.sku,
-        "product_id": {"$ne": product_id},
-        "is_active": True
-    })
-    
-    if sku_check:
+    if await repo.get_active_by_sku(product.sku, exclude_product_id=product_id):
         raise HTTPException(status_code=400, detail="SKU already in use by another product")
 
     if product.distributor_id:
-        distributor = await db.distributors.find_one({"distributor_id": product.distributor_id}, {"_id": 0})
-        if not distributor:
+        if not await DistributorsRepository(pg).get_distributor(product.distributor_id):
             raise HTTPException(status_code=400, detail="Distributor not found")
 
     now = datetime.now(timezone.utc).isoformat()
 
-    await db.products.update_one(
-        {"product_id": product_id},
-        {"$set": {
-            **product.model_dump(),
-            "updated_at": now
-        }}
-    )
-    
+    # $set of every ProductBase field + updated_at (the Mongo update, field for field)
+    await repo.update_product(product_id, {**product.model_dump(), "updated_at": now})
+
     return {"message": "Product updated"}
 
 @router.delete("/products/{product_id}")
-async def delete_product(product_id: str, user: dict = Depends(get_current_user)):
+async def delete_product(product_id: str, user: dict = Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     """Soft delete a product (admin only)"""
-    db = get_db()
-    
+    repo = ProductsRepository(pg)
+
     # Check admin permission
     if "*" not in (user.permissions or []) and "admin.products" not in (user.permissions or []):
         raise HTTPException(status_code=403, detail="Admin access required")
-    
-    existing = await db.products.find_one({"product_id": product_id}, {"_id": 0})
-    if not existing:
+
+    if not await repo.get_product(product_id):
         raise HTTPException(status_code=404, detail="Product not found")
-    
+
     now = datetime.now(timezone.utc).isoformat()
-    
-    await db.products.update_one(
-        {"product_id": product_id},
-        {"$set": {
-            "is_active": False,
-            "updated_at": now
-        }}
-    )
-    
+
+    await repo.update_product(product_id, {"is_active": False, "updated_at": now})
+
     return {"message": "Product deleted"}
 
 @router.get("/products/{product_id}")
-async def get_product(product_id: str, user: dict = Depends(get_current_user)):
+async def get_product(product_id: str, user: dict = Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     """Get a specific product"""
-    db = get_db()
-    
-    product = await db.products.find_one({"product_id": product_id}, {"_id": 0})
+    product = await ProductsRepository(pg).get_product(product_id)
     if not product:
         raise HTTPException(status_code=404, detail="Product not found")
-    
-    return product
+
+    return api_doc(product)
 
 @router.post("/products/parse-bulk")
 async def parse_bulk_products(request: dict, user: dict = Depends(get_current_user)):

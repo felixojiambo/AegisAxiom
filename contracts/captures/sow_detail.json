@@ -1,0 +1,287 @@
+{
+  "domain": "mongo (3b)",
+  "name": "sow_detail",
+  "request": {
+    "auth": true,
+    "method": "GET",
+    "path": "/api/sales-ops/opportunities/opp_test_002/sow?lob=managed_services"
+  },
+  "sample": {
+    "assigned_to": "user_test_salesrep",
+    "assigned_to_name": "Steve Rogers",
+    "billing_account_email": "<redacted:str>",
+    "billing_account_phone": "555-0100",
+    "billing_terms": "milestone",
+    "boa_authorized_users": [
+      {
+        "email": "<redacted:str>",
+        "max_hours_allowed": 40.0,
+        "name": "Maria Hill",
+        "phone": "555-0103",
+        "user_id": "user_test_pm"
+      },
+      {
+        "email": "<redacted:null>",
+        "max_hours_allowed": 10.0,
+        "name": "External Approver",
+        "phone": null,
+        "user_id": "ext_auth_1"
+      }
+    ],
+    "contact_roles": [
+      {
+        "contact_id": "con_test_004",
+        "email": "<redacted:str>",
+        "name": "Primary Contact",
+        "phone": "555-0101",
+        "role": "primary"
+      },
+      {
+        "contact_id": "con_test_005",
+        "email": "<redacted:str>",
+        "name": "Billing Contact",
+        "phone": null,
+        "role": "billing"
+      }
+    ],
+    "contract_type": "fixed_fee",
+    "created_at": "2026-11-28T18:49:37.955000",
+    "created_by": "user_d119bec76af2",
+    "end_date": "2027-03-31",
+    "executive_summary": "Phase 3 baseline SOW (deep sample for the 3b round-trip).",
+    "expected_completion_date": "2027-03-31",
+    "last_edited_by": "user_d119bec76af2",
+    "line_of_business": "managed_services",
+    "milestones": [
+      {
+        "bullets": [
+          {
+            "bullet_id": "bl_base_1",
+            "bullet_text": "Site survey",
+            "deliverable": "Survey report",
+            "estimated_hours": 12.5,
+            "order": 0,
+            "subtasks": [
+              {
+                "description": "Collect floor plans",
+                "order": 0,
+                "subtask_id": "st_base_1"
+              },
+              {
+                "description": "Walk-through",
+                "order": 1,
+                "subtask_id": "st_base_2"
+              }
+            ]
+          },
+          {
+            "bullet_id": "bl_base_2",
+            "bullet_text": "Inventory",
+            "deliverable": null,
+            "estimated_hours": 6.0,
+            "order": 1,
+            "subtasks": []
+          }
+        ],
+        "milestone_id": "ms_base_1",
+        "milestone_name": "Discovery",
+        "order": 0
+      },
+      {
+        "bullets": [
+          {
+            "bullet_id": "bl_base_3",
+            "bullet_text": "Install",
+            "deliverable": "Live network",
+            "estimated_hours": 20.0,
+            "order": 0,
+            "subtasks": []
+          }
+        ],
+        "milestone_id": "ms_base_2",
+        "milestone_name": "Cutover",
+        "order": 1
+      }
+    ],
+    "monthly_rate": 1200.0,
+    "opportunity_id": "opp_test_002",
+    "payment_terms": "net_30",
+    "prose_sections": [
+      {
+        "content": "Summary prose.",
+        "kind": "executive_summary",
+        "order": 0,
+        "removable": false,
+        "source_citations": null
+      },
+      {
+        "content": "Assumes access.",
+        "kind": "assumptions",
+        "order": 1,
+        "removable": true,
+        "source_citations": null
+      }
+    ],
+    "selected_line_item_ids": [],
+    "selected_resource_assignment_ids": [],
+    "service_location": {
+      "address": "1 Test Way",
+      "city": "Testville",
+      "country": "US",
+      "notes": "Dock B",
+      "postal_code": "75001",
+      "state": "TX"
+    },
+    "smart_achievable": "Yes",
+    "smart_measurable": "100% sites",
+    "smart_relevant": "Core",
+    "smart_specific": "Migrate site network",
+    "smart_time_bound": "Q1",
+    "sow_id": "sow_07ee8fbf281e",
+    "sow_product_items": [
+      {
+        "item_category": "hardware",
+        "item_id": "pi_base_1",
+        "notes": null,
+        "product_id": null,
+        "product_name": "Managed switch",
+        "product_sku": "HW-SW-24",
+        "quantity": 4,
+        "source": "manual",
+        "supplier_name": "Acme",
+        "total_price": 3400.0,
+        "unit": "each",
+        "unit_price": 850.0
+      },
+      {
+        "item_category": "materials",
+        "item_id": "pi_base_2",
+        "notes": "1000ft spools",
+        "procurement_status": "pending_pricing",
+        "product_id": null,
+        "product_name": "Cat6 cable",
+        "product_sku": null,
+        "quantity": 10,
+        "source": "needs_sourcing",
+        "supplier_name": null,
+        "total_price": 250.0,
+        "unit": null,
+        "unit_price": 25.0
+      }
+    ],
+    "special_billing_instructions": "PO required",
+    "start_date": "2027-01-04",
+    "status": "in_progress",
+    "total_amount": 48250.0,
+    "updated_at": "2026-11-28T18:49:37.955000",
+    "version": 1
+  },
+  "shape": {
+    "assigned_to": "str",
+    "assigned_to_name": "str",
+    "billing_account_email": "str",
+    "billing_account_phone": "str",
+    "billing_terms": "str",
+    "boa_authorized_users": [
+      {
+        "email": "str",
+        "max_hours_allowed": "float",
+        "name": "str",
+        "phone": "str",
+        "user_id": "str"
+      }
+    ],
+    "contact_roles": [
+      {
+        "contact_id": "str",
+        "email": "str",
+        "name": "str",
+        "phone": "str",
+        "role": "str"
+      }
+    ],
+    "contract_type": "str",
+    "created_at": "str",
+    "created_by": "str",
+    "end_date": "str",
+    "executive_summary": "str",
+    "expected_completion_date": "str",
+    "last_edited_by": "str",
+    "line_of_business": "str",
+    "milestones": [
+      {
+        "bullets": [
+          {
+            "bullet_id": "str",
+            "bullet_text": "str",
+            "deliverable": "str",
+            "estimated_hours": "float",
+            "order": "int",
+            "subtasks": [
+              {
+                "description": "str",
+                "order": "int",
+                "subtask_id": "str"
+              }
+            ]
+          }
+        ],
+        "milestone_id": "str",
+        "milestone_name": "str",
+        "order": "int"
+      }
+    ],
+    "monthly_rate": "float",
+    "opportunity_id": "str",
+    "payment_terms": "str",
+    "prose_sections": [
+      {
+        "content": "str",
+        "kind": "str",
+        "order": "int",
+        "removable": "bool",
+        "source_citations": "null"
+      }
+    ],
+    "selected_line_item_ids": [],
+    "selected_resource_assignment_ids": [],
+    "service_location": {
+      "address": "str",
+      "city": "str",
+      "country": "str",
+      "notes": "str",
+      "postal_code": "str",
+      "state": "str"
+    },
+    "smart_achievable": "str",
+    "smart_measurable": "str",
+    "smart_relevant": "str",
+    "smart_specific": "str",
+    "smart_time_bound": "str",
+    "sow_id": "str",
+    "sow_product_items": [
+      {
+        "item_category": "str",
+        "item_id": "str",
+        "notes": "str",
+        "procurement_status": "str",
+        "product_id": "null",
+        "product_name": "str",
+        "product_sku": "str",
+        "quantity": "int",
+        "source": "str",
+        "supplier_name": "str",
+        "total_price": "float",
+        "unit": "str",
+        "unit_price": "float"
+      }
+    ],
+    "special_billing_instructions": "str",
+    "start_date": "str",
+    "status": "str",
+    "total_amount": "float",
+    "updated_at": "str",
+    "version": "int"
+  },
+  "status": 200
+}

@@ -1,6 +1,8 @@
-"""RBAC-aware MongoDB filter builders.
+"""RBAC-aware AI filter builders.
 
-Each function returns a MongoDB filter dict scoped to the user's permissions.
+``deal_scope`` / ``commission_scope`` / ``opportunity_scope`` return a RowScope for the
+Postgres tables (Phase 3a, D28). Every other function returns a MongoDB filter dict
+scoped to the user's permissions.
 Users with *.view.all see everything; users with *.view.own see only their own data.
 Users with neither get a deny-all filter (matches nothing).
 """
@@ -14,30 +16,43 @@ import re
 from auth_helper import has_perm
 
 
-def deal_filter(user) -> dict:
+# ── Postgres tables (Phase 3a, D28): RowScope, not filter dicts ─────────────
+# deals / commissions / opportunities are on Postgres. Their visibility is an
+# explicit RowScope; the owning repository maps OWN onto its owner columns
+# (deals: deal_owner_id / assigned_sales_rep_id / assigned_agent_id + the user's
+# account_id; commissions: user_id; opportunities: opportunity_owner_id /
+# assigned_sales_ops_id / agent_of_record_id). Same outcomes as the former
+# deal_filter / commission_filter / opportunity_filter dicts. The AI path never
+# had a contractor branch, unlike auth_helper.get_deal_scope.
+
+def deal_scope(user):
+    from repositories.scopes import RowScope
     if has_perm(user, "deals.view.all"):
-        return {}
+        return RowScope.all()
     if has_perm(user, "deals.view.own"):
-        conds = []
-        if getattr(user, "user_id", None):
-            conds.extend([
-                {"deal_owner_id": user.user_id},
-                {"assigned_sales_rep_id": user.user_id},
-                {"assigned_agent_id": user.user_id},
-            ])
-        if getattr(user, "account_id", None):
-            conds.append({"account_id": user.account_id})
-        return {"$or": conds} if conds else {"_id": {"$exists": False}}
-    return {"_id": {"$exists": False}}
+        return RowScope.own(getattr(user, "user_id", None), getattr(user, "account_id", None))
+    return RowScope.none()
 
 
-def commission_filter(user) -> dict:
+def commission_scope(user):
+    from repositories.scopes import RowScope
     if has_perm(user, "commissions.view.all"):
-        return {}
-    if has_perm(user, "commissions.view.own"):
-        if getattr(user, "user_id", None):
-            return {"user_id": user.user_id}
-    return {"_id": {"$exists": False}}
+        return RowScope.all()
+    if has_perm(user, "commissions.view.own") and getattr(user, "user_id", None):
+        return RowScope.own(user.user_id)
+    return RowScope.none()
+
+
+def opportunity_scope(user):
+    from repositories.scopes import RowScope
+    if has_perm(user, "opportunities.view.all"):
+        return RowScope.all()
+    if has_perm(user, "opportunities.view.own"):
+        return RowScope.own(getattr(user, "user_id", None))
+    return RowScope.none()
+
+
+# ── Mongo collections ────────────────────────────────────────────────────────
 
 
 def zoho_commission_filter(user) -> dict:
@@ -62,21 +77,6 @@ def zoho_deal_filter(user) -> dict:
             conds.append({"deal_owner_email": user.email.lower()})
         if getattr(user, "name", None):
             conds.append({"agent_of_record_name": {"$regex": re.escape(user.name), "$options": "i"}})
-        return {"$or": conds} if conds else {"_id": {"$exists": False}}
-    return {"_id": {"$exists": False}}
-
-
-def opportunity_filter(user) -> dict:
-    if has_perm(user, "opportunities.view.all"):
-        return {}
-    if has_perm(user, "opportunities.view.own"):
-        conds = []
-        if getattr(user, "user_id", None):
-            conds.extend([
-                {"opportunity_owner_id": user.user_id},
-                {"assigned_sales_ops_id": user.user_id},
-                {"agent_of_record_id": user.user_id},
-            ])
         return {"$or": conds} if conds else {"_id": {"$exists": False}}
     return {"_id": {"$exists": False}}
 

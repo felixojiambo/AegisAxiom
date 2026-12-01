@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
 from db.session import get_session
+from repositories.opportunities import OpportunitiesRepository
 from repositories.users import UserRepository
 from auth_helper import get_current_user, has_perm
 from middleware.ai_authz import require_ai_permission
@@ -282,6 +283,7 @@ async def _check_sow_blockers_internal(db, opportunity_id: str, sow_id: str) -> 
 async def get_opportunity_sow_tasks(
     opportunity_id: str,
     db=Depends(get_db),
+    pg: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user)
 ):
     """
@@ -294,15 +296,12 @@ async def get_opportunity_sow_tasks(
         raise HTTPException(status_code=403, detail="Insufficient permissions")
 
     # Verify opportunity exists
-    opportunity = await db.opportunities.find_one(
-        {"opportunity_id": opportunity_id},
-        {"_id": 0}
-    )
+    opportunity = await OpportunitiesRepository(pg).get_opportunity(opportunity_id, include_deleted=True)
     if not opportunity:
         raise HTTPException(status_code=404, detail="Opportunity not found")
     
     # Get LOBs from opportunity
-    lobs = opportunity.get("lines_of_business", [])
+    lobs = opportunity.lines_of_business
     if not lobs:
         return {
             "opportunity": opportunity,
@@ -393,6 +392,7 @@ async def get_opportunity_sow_by_lob(
     opportunity_id: str,
     lob: str,
     db=Depends(get_db),
+    pg: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user)
 ):
     """Get the SOW for a specific LOB within an opportunity."""
@@ -400,15 +400,12 @@ async def get_opportunity_sow_by_lob(
         raise HTTPException(status_code=403, detail="Insufficient permissions")
 
     # Verify opportunity exists
-    opportunity = await db.opportunities.find_one(
-        {"opportunity_id": opportunity_id},
-        {"_id": 0}
-    )
+    opportunity = await OpportunitiesRepository(pg).get_opportunity(opportunity_id, include_deleted=True)
     if not opportunity:
         raise HTTPException(status_code=404, detail="Opportunity not found")
 
     # Check if LOB exists in opportunity
-    if lob not in opportunity.get("lines_of_business", []):
+    if lob not in opportunity.lines_of_business:
         raise HTTPException(status_code=400, detail=f"LOB '{lob}' not found in opportunity")
     
     # Fetch SOW for this LOB
@@ -456,6 +453,7 @@ async def get_opportunity_sow_by_lob(
 async def get_all_sows_for_opportunity(
     opportunity_id: str,
     db=Depends(get_db),
+    pg: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user)
 ):
     """
@@ -467,10 +465,7 @@ async def get_all_sows_for_opportunity(
         raise HTTPException(status_code=403, detail="Insufficient permissions")
 
     # Verify opportunity exists
-    opportunity = await db.opportunities.find_one(
-        {"opportunity_id": opportunity_id},
-        {"_id": 0}
-    )
+    opportunity = await OpportunitiesRepository(pg).get_opportunity(opportunity_id, include_deleted=True)
     if not opportunity:
         raise HTTPException(status_code=404, detail="Opportunity not found")
     
@@ -501,15 +496,12 @@ async def create_or_update_sow(
         raise HTTPException(status_code=403, detail="Insufficient permissions")
 
     # Verify opportunity exists
-    opportunity = await db.opportunities.find_one(
-        {"opportunity_id": opportunity_id},
-        {"_id": 0}
-    )
+    opportunity = await OpportunitiesRepository(pg).get_opportunity(opportunity_id, include_deleted=True)
     if not opportunity:
         raise HTTPException(status_code=404, detail="Opportunity not found")
 
     # Check if LOB exists in opportunity
-    if lob not in opportunity.get("lines_of_business", []):
+    if lob not in opportunity.lines_of_business:
         raise HTTPException(status_code=400, detail=f"LOB '{lob}' not found in opportunity")
     
     # Check if SOW already exists for this LOB
@@ -1167,6 +1159,7 @@ async def regenerate_sow_section(
     section_kind: str,
     body: SOWSectionRegenerateRequest,
     db=Depends(get_db),
+    pg: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
 ):
     """Regenerate one Professional Services SOW prose section.
@@ -1219,9 +1212,8 @@ async def regenerate_sow_section(
             },
         )
 
-    opportunity = await db.opportunities.find_one(
-        {"opportunity_id": opportunity_id}, {"_id": 0}
-    )
+    _opp = await OpportunitiesRepository(pg).get_opportunity(opportunity_id, include_deleted=True)
+    opportunity = _opp.model_dump(exclude_none=True) if _opp else None
 
     # Compose the candidate. The service is pure: no DB writes, no
     # LLM call, no env reads. See backend/services/sow_section_regeneration.py.

@@ -3,7 +3,12 @@
 from services.ai.agents.base import BaseAgent
 from services.ai.agents.registry import register
 from services.ai.query_interpreter import build_deal_filters, build_opportunity_filters
-from services.ai.data_fetcher import run_aggregations, format_summary
+from services.ai.data_fetcher import (
+    format_summary, label_aggregation_results, normalize_aggregation_specs, run_aggregations,
+)
+from db.session import get_sessionmaker
+from repositories.deals import DealsRepository
+from repositories.opportunities import OpportunitiesRepository
 
 
 # Curated field descriptions for important fields.
@@ -99,38 +104,42 @@ COMMUNICATION RULES:
 - NEVER hallucinate. Only reference data provided above."""
 
     async def fetch_data(self, db, user, query: dict) -> dict:
-        local_filter, zoho_filter, limit = build_deal_filters(query, user)
+        # deals + opportunities are on Postgres (Phase 3a, D28/D33): repositories.
+        # zoho_deals stays on Mongo (Phase 10).
+        deal_scope, deal_query, zoho_filter, limit = build_deal_filters(query, user)
+        opp_scope, opp_query, opp_limit = build_opportunity_filters(query, user)
         sort_field = query.get("sort_field") or "created_at"
-        sort_dir = -1 if query.get("sort_direction", "desc") == "desc" else 1
+        descending = query.get("sort_direction", "desc") == "desc"
         aggregations = query.get("aggregations", [])
+        specs = normalize_aggregation_specs(aggregations)
 
-        local_docs = await db.deals.find(local_filter, {"_id": 0}).sort(sort_field, sort_dir).limit(limit).to_list(limit)
-        zoho_docs = await db.zoho_deals.find(zoho_filter, {"_id": 0}).sort("synced_at", -1).limit(limit).to_list(limit)
+        summaries = {}
+        async with get_sessionmaker()() as pg:
+            deals_repo, opps_repo = DealsRepository(pg), OpportunitiesRepository(pg)
+            local_docs = [d.model_dump(exclude_none=True) for d in await deals_repo.search_for_ai(
+                deal_scope, deal_query, sort_field=sort_field, descending=descending, limit=limit)]
+            opp_docs = [o.model_dump(exclude_none=True) for o in await opps_repo.search_for_ai(
+                opp_scope, opp_query, sort_field="created_at", descending=descending, limit=opp_limit)]
+            if aggregations:
+                summaries["deals"] = label_aggregation_results(
+                    await deals_repo.aggregate_for_ai(deal_scope, deal_query, specs))
+            zoho_docs = await db.zoho_deals.find(zoho_filter, {"_id": 0}).sort("synced_at", -1).limit(limit).to_list(limit)
+            if aggregations:
+                summaries["zoho_deals"] = await run_aggregations(db, "zoho_deals", zoho_filter, aggregations)
+                summaries["opportunities"] = label_aggregation_results(
+                    await opps_repo.aggregate_for_ai(opp_scope, opp_query, specs))
 
-        # Also fetch opportunities
-        opp_filter, opp_limit = build_opportunity_filters(query, user)
-        opp_docs = await db.opportunities.find(opp_filter, {"_id": 0}).sort("created_at", sort_dir).limit(opp_limit).to_list(opp_limit)
+            # Only compute total count when needed (aggregations or truncation detected)
+            hit_limit = len(local_docs) == limit or len(zoho_docs) == limit or len(opp_docs) == opp_limit
+            total = None
+            if aggregations or hit_limit:
+                total = (
+                    await deals_repo.count_for_ai(deal_scope, deal_query)
+                    + await db.zoho_deals.count_documents(zoho_filter)
+                    + await opps_repo.count_for_ai(opp_scope, opp_query)
+                )
 
         docs = local_docs + zoho_docs + opp_docs
-
-        # Run aggregations if requested
-        summaries = {}
-        if aggregations:
-            for coll, filt in [("deals", local_filter), ("zoho_deals", zoho_filter), ("opportunities", opp_filter)]:
-                result = await run_aggregations(db, coll, filt, aggregations)
-                if result:
-                    summaries[coll] = result
-
-        summary_str = format_summary(summaries)
-
-        # Only compute total count when needed (aggregations or truncation detected)
-        hit_limit = len(local_docs) == limit or len(zoho_docs) == limit or len(opp_docs) == opp_limit
-        total = None
-        if aggregations or hit_limit:
-            total = (
-                await db.deals.count_documents(local_filter)
-                + await db.zoho_deals.count_documents(zoho_filter)
-                + await db.opportunities.count_documents(opp_filter)
-            )
+        summary_str = format_summary({k: v for k, v in summaries.items() if v})
 
         return {"docs": docs, "summary": summary_str, "total_count": total}

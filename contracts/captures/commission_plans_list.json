@@ -1,0 +1,92 @@
+{
+  "additive": {
+    "items[].account_number": "null",
+    "items[].approved_at": "null",
+    "items[].approved_by": "null",
+    "items[].cost_type": "null",
+    "items[].cost_value": "null",
+    "items[].created_by": "null",
+    "items[].paid_by": "null",
+    "items[].partner_name": "null",
+    "items[].period": "null",
+    "items[].rejected_at": "null",
+    "items[].rejected_by": "null",
+    "items[].rejection_reason": "null",
+    "items[].revenue": "null",
+    "items[].source": "null",
+    "items[].source_record_id": "null",
+    "items[].template_id": "null",
+    "items[].tier_name": "null",
+    "items[].tier_number": "null",
+    "items[].tiers": "null",
+    "items[].totals": "null",
+    "items[].updated_at": "null"
+  },
+  "domain": "mongo (3a)",
+  "name": "commission_plans_list",
+  "request": {
+    "auth": true,
+    "method": "GET",
+    "path": "/api/commission-management/plans"
+  },
+  "sample": {
+    "items": [
+      {
+        "amount_owed": 9500,
+        "amount_paid": 9500,
+        "commission_id": "comm_test_001",
+        "commission_rate": 0.1,
+        "commission_type": "sales_rep",
+        "created_at": "2026-11-23T18:48:34.020000",
+        "deal_id": "deal_test_001",
+        "deal_name": "Wayne Enterprises - Batcave Network Refresh",
+        "is_test_data": true,
+        "notes": "Paid on deal close.",
+        "paid_date": "2026-11-25",
+        "potential_amount": 9500,
+        "status": "paid",
+        "user_id": "user_test_salesrep",
+        "user_name": "Steve Rogers"
+      },
+      {
+        "amount_owed": 4750,
+        "amount_paid": 0,
+        "commission_id": "comm_test_002",
+        "commission_rate": 0.05,
+        "commission_type": "agent",
+        "created_at": "2026-11-23T18:48:34.020000",
+        "deal_id": "deal_test_001",
+        "deal_name": "Wayne Enterprises - Batcave Network Refresh",
+        "is_test_data": true,
+        "notes": "Agent commission pending finance review.",
+        "paid_date": null,
+        "potential_amount": 4750,
+        "status": "pending",
+        "user_id": "user_test_agent",
+        "user_name": "Natasha Romanoff"
+      }
+    ]
+  },
+  "shape": {
+    "items": [
+      {
+        "amount_owed": "int",
+        "amount_paid": "int",
+        "commission_id": "str",
+        "commission_rate": "float",
+        "commission_type": "str",
+        "created_at": "str",
+        "deal_id": "str",
+        "deal_name": "str",
+        "is_test_data": "bool",
+        "notes": "str",
+        "paid_date": "str",
+        "potential_amount": "int",
+        "status": "str",
+        "user_id": "str",
+        "user_name": "str"
+      }
+    ]
+  },
+  "status": 200
+}

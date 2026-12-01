@@ -27,7 +27,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
 from db.session import get_session
+from repositories.commissions import CommissionsRepository
 from repositories.users import UserRepository
+from services.api_time import api_doc
 from middleware.ai_authz import require_ai_permission
 from middleware.tenant_scoping import get_current_tenant_id, require_root_tenant
 from services.field_registry import (
@@ -242,7 +244,8 @@ def _require_commissions_edit(user: Any) -> None:
     dependencies=[Depends(require_ai_permission("finance.commissions.view"))],
 )
 async def commissions_overview(current_user=Depends(get_current_user),
-    tenant_id: str = Depends(get_current_tenant_id)):
+    tenant_id: str = Depends(get_current_tenant_id),
+    pg: AsyncSession = Depends(get_session)):
     """Aggregated KPIs for the commissions section of the finance dashboard.
 
     Returns commission totals (owed/paid/potential), Zoho commission aggregations,
@@ -254,7 +257,9 @@ async def commissions_overview(current_user=Depends(get_current_user),
     # Phase 1E.3c — Finance is SimpliMeta-internal only.
     require_root_tenant(tenant_id)
 
-    comms = await db.commissions.find({}, {"_id": 0}).to_list(5000)
+    # Stored keys only (exclude_none), as the Mongo docs were: the sums use .get(k, 0).
+    comms = [c.model_dump(exclude_none=True) for c in
+             await CommissionsRepository(pg).list_commissions(limit=5000, newest_first=False)]
     zoho_comms = await db.zoho_commissions.find({}, {"_id": 0}).to_list(5000)
     # TRANSITIONAL (N4): read all three invoice sources until legacy collections are formally retired.
     # - db.invoices: oldest legacy collection (pre-ar_invoices era).
@@ -367,6 +372,7 @@ async def list_commissions(
     sort_dir: int = -1,
     current_user=Depends(get_current_user),
     tenant_id: str = Depends(get_current_tenant_id),
+    pg: AsyncSession = Depends(get_session),
 ):
     """Paginated, filterable commission list.
 
@@ -374,37 +380,17 @@ async def list_commissions(
     only raw commission payment records.  Capped at 200 items per page.
     """
     _require_commissions_view(current_user)
-    db = get_db()
     # Phase 1E.3c — Finance is SimpliMeta-internal only.
     require_root_tenant(tenant_id)
 
-    filt: dict = {}
-    # Exclude commission plans (which have a "tiers" field)
-    filt["tiers"] = {"$exists": False}
-
-    if status:
-        filt["status"] = status
-    if user_id:
-        filt["user_id"] = user_id
-    if commission_type:
-        filt["commission_type"] = commission_type
-    if date_from or date_to:
-        date_range: dict = {}
-        if date_from:
-            date_range["$gte"] = date_from
-        if date_to:
-            date_range["$lte"] = date_to
-        filt["paid_date"] = date_range
-
+    # Excludes commission plans (Mongo: tiers $exists false; D25: kind = plan).
     effective_limit = min(limit, 200)
-    total = await db.commissions.count_documents(filt)
-    docs = (
-        await db.commissions.find(filt, {"_id": 0})
-        .sort(sort_by, sort_dir)
-        .skip(skip)
-        .limit(effective_limit)
-        .to_list(effective_limit)
+    items, total = await CommissionsRepository(pg).list_payment_records(
+        status=status or None, user_id=user_id or None, commission_type=commission_type or None,
+        paid_from=date_from or None, paid_to=date_to or None,
+        sort_by=sort_by, descending=sort_dir < 0, skip=skip, limit=effective_limit,
     )
+    docs = [api_doc(c) for c in items]
     return {"items": docs, "total": total, "skip": skip, "limit": limit}
 
 
@@ -418,6 +404,7 @@ async def update_commission(
     request: Request,
     current_user=Depends(get_current_user),
     tenant_id: str = Depends(get_current_tenant_id),
+    pg: AsyncSession = Depends(get_session),
 ):
     """Update an editable subset of fields on a commission record.
 
@@ -447,7 +434,8 @@ async def update_commission(
         raise HTTPException(status_code=400, detail="No valid fields to update")
 
     # Fetch current state for crud_envelope before-snapshot
-    before = await db.commissions.find_one({"commission_id": commission_id}, {"_id": 0})
+    _before = await CommissionsRepository(pg).get_commission(commission_id)
+    before = api_doc(_before.model_dump(exclude_none=True)) if _before else None
     if before is None:
         before = await db.local_commissions.find_one(
             {"commission_id": commission_id}, {"_id": 0}
@@ -465,14 +453,12 @@ async def update_commission(
         before=before,
         request=request,
     ) as ctx:
-        result1 = await db.commissions.update_one(
-            {"commission_id": commission_id}, {"$set": update_doc}
-        )
+        main_updated = await CommissionsRepository(pg).patch_commission(commission_id, update_doc)
         result2 = await db.local_commissions.update_one(
             {"commission_id": commission_id}, {"$set": update_doc}
         )
 
-        if result1.matched_count == 0 and result2.matched_count == 0:
+        if main_updated is None and result2.matched_count == 0:
             raise HTTPException(status_code=404, detail="Commission record not found")
 
         after = {**before, **update_doc}
@@ -494,6 +480,7 @@ async def bulk_delete_commissions(
     request: Request,
     current_user=Depends(get_current_user),
     tenant_id: str = Depends(get_current_tenant_id),
+    pg: AsyncSession = Depends(get_session),
 ):
     """Bulk-delete commission records by ID list.
 
@@ -513,23 +500,21 @@ async def bulk_delete_commissions(
         db=db,
         request=request,
     ) as ctx:
-        result1 = await db.commissions.delete_many(
-            {"commission_id": {"$in": commission_ids}}
-        )
+        deleted_main = await CommissionsRepository(pg).delete_commissions(commission_ids)
         result2 = await db.local_commissions.delete_many(
             {"commission_id": {"$in": commission_ids}}
         )
         ctx.set_after(
             {
                 "deleted_ids": commission_ids,
-                "deleted_from_main": result1.deleted_count,
+                "deleted_from_main": deleted_main,
                 "deleted_from_local": result2.deleted_count,
             }
         )
 
     return {
-        "message": f"Deleted {result1.deleted_count + result2.deleted_count} commission records",
-        "deleted_from_main": result1.deleted_count,
+        "message": f"Deleted {deleted_main + result2.deleted_count} commission records",
+        "deleted_from_main": deleted_main,
         "deleted_from_local": result2.deleted_count,
     }
 
@@ -543,6 +528,7 @@ async def delete_commission(
     request: Request,
     current_user=Depends(get_current_user),
     tenant_id: str = Depends(get_current_tenant_id),
+    pg: AsyncSession = Depends(get_session),
 ):
     """Delete a single commission record by ID.
 
@@ -553,7 +539,8 @@ async def delete_commission(
     # Phase 1E.3c — Finance is SimpliMeta-internal only.
     require_root_tenant(tenant_id)
 
-    before = await db.commissions.find_one({"commission_id": commission_id}, {"_id": 0})
+    _before = await CommissionsRepository(pg).get_commission(commission_id)
+    before = api_doc(_before.model_dump(exclude_none=True)) if _before else None
     if before is None:
         before = await db.local_commissions.find_one(
             {"commission_id": commission_id}, {"_id": 0}
@@ -571,16 +558,16 @@ async def delete_commission(
         before=before,
         request=request,
     ) as ctx:
-        result1 = await db.commissions.delete_one({"commission_id": commission_id})
+        deleted_main = int(await CommissionsRepository(pg).delete_commission(commission_id))
         result2 = await db.local_commissions.delete_one({"commission_id": commission_id})
 
-        if result1.deleted_count == 0 and result2.deleted_count == 0:
+        if deleted_main == 0 and result2.deleted_count == 0:
             raise HTTPException(status_code=404, detail="Commission record not found")
 
         ctx.set_after(
             {
                 "commission_id": commission_id,
-                "deleted_from_main": result1.deleted_count,
+                "deleted_from_main": deleted_main,
                 "deleted_from_local": result2.deleted_count,
             }
         )
@@ -588,7 +575,7 @@ async def delete_commission(
     return {
         "message": "Commission record deleted",
         "commission_id": commission_id,
-        "deleted_from_main": result1.deleted_count,
+        "deleted_from_main": deleted_main,
         "deleted_from_local": result2.deleted_count,
     }
 

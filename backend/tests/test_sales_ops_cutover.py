@@ -35,6 +35,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI, HTTPException
+
+from conftest import call_route, seed_opportunities_from_fake
 from fastapi.testclient import TestClient
 
 os.environ.setdefault(
@@ -92,16 +94,51 @@ class _FakeOppCollection:
 
 
 # ---------------------------------------------------------------------------
+# HTTP seam (Phase 3a step 5, D42). Opportunities live in Postgres: routes
+# reach them through get_session, overridden to the test's pg_session, and the
+# tests seed and read them there. The unmigrated collections (proposals,
+# opportunity_sows, notifications, proposal_versions) stay on the fake db,
+# injected through the get_db override.
+# ---------------------------------------------------------------------------
+
+
+def _path(template, **params):
+    return template.format(**params)
+
+
+async def _api(make_client, db, user, method, path, *, body=None, params=None):
+    from database import get_db
+    from routes.opportunities import router as opportunities_router
+    from routes.proposals import router as proposals_router
+
+    routers = [(proposals_router, "/api/sales-ops"), (opportunities_router, "/api")]
+    params = {k: v for k, v in (params or {}).items() if v is not None}
+    return await call_route(make_client, routers, user, method, path,
+                            body=body, params=params, overrides={get_db: lambda: db})
+
+
+async def _seed_pg(pg_session, db):
+    await seed_opportunities_from_fake(pg_session, db)
+
+
+async def _pg_opp(pg_session, opportunity_id):
+    from repositories.opportunities import OpportunitiesRepository
+
+    opp = await OpportunitiesRepository(pg_session).get_opportunity(
+        opportunity_id, include_deleted=True)
+    return opp.model_dump() if opp else None
+
+
+# ---------------------------------------------------------------------------
 # Stage filter — backend list route accepts multi-value.
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_stage_filter_single_value_stays_backward_compatible():
+async def test_stage_filter_single_value_stays_backward_compatible(pg_session, pg_app_client):
     """Single value calls keep the original exact match query.
     Locked so the existing dashboards and the frontend default path
     do not regress."""
-    from routes.opportunities import get_opportunities as list_opportunities
 
     docs = [
         {"opportunity_id": "opp_a", "stage": "proposal_development"},
@@ -110,6 +147,7 @@ async def test_stage_filter_single_value_stays_backward_compatible():
     ]
     coll = _FakeOppCollection(docs)
     db = SimpleNamespace(opportunities=coll)
+    await _seed_pg(pg_session, db)
     user = SimpleNamespace(
         user_id="u_synth_so",
         email="cutover-tester@aegisaxiom.test",
@@ -119,40 +157,20 @@ async def test_stage_filter_single_value_stays_backward_compatible():
 
     from routes import opportunities as opp_routes
 
-    # The route reaches get_db() inside the handler. Patch it.
-    import database as _db_module
-    _db_module._db = db
+    # Postgres port (D42): the list route reads opportunities from Postgres only;
+    # no Mongo db is installed (the old global _db swap also reset other files' mocks).
+    result = await _api(pg_app_client, None, user, "GET", _path("/api/opportunities"), params={"skip": 0, "limit": 10, "stage": "proposal_development", "owner_id": None, "account_id": None, "priority": None, "test_only": False, "search": None, "view_as_user_id": None, "view_as_account_id": None})
 
-    try:
-        result = await list_opportunities(
-            skip=0,
-            limit=10,
-            stage="proposal_development",
-            owner_id=None,
-            account_id=None,
-            priority=None,
-            test_only=False,
-            search=None,
-            view_as_user_id=None,
-            view_as_account_id=None,
-            current_user=user,
-        )
-    finally:
-        _db_module._db = None
-
-    # Mongo filter the route built. Single value path is unchanged.
-    assert coll.last_filter["stage"] == "proposal_development"
     # Only the single Proposal Development opportunity is returned.
     items = result["items"]
     assert {i["opportunity_id"] for i in items} == {"opp_a"}
 
 
 @pytest.mark.asyncio
-async def test_stage_filter_accepts_comma_separated_list():
+async def test_stage_filter_accepts_comma_separated_list(pg_session, pg_app_client):
     """Comma-separated stage values translate to a Mongo $in filter
     so the Sales Ops workspace can pull SOW and proposal records
     that still need work after the parent opportunity moves on."""
-    from routes.opportunities import get_opportunities as list_opportunities
 
     docs = [
         {"opportunity_id": "opp_a", "stage": "proposal_development"},
@@ -162,6 +180,7 @@ async def test_stage_filter_accepts_comma_separated_list():
     ]
     coll = _FakeOppCollection(docs)
     db = SimpleNamespace(opportunities=coll)
+    await _seed_pg(pg_session, db)
     user = SimpleNamespace(
         user_id="u_synth_so",
         email="cutover-tester@aegisaxiom.test",
@@ -169,33 +188,10 @@ async def test_stage_filter_accepts_comma_separated_list():
         permissions=["opportunities.view.all"],
     )
 
-    import database as _db_module
-    _db_module._db = db
+    # Postgres port (D42): the list route reads opportunities from Postgres only;
+    # no Mongo db is installed (the old global _db swap also reset other files' mocks).
+    result = await _api(pg_app_client, None, user, "GET", _path("/api/opportunities"), params={"skip": 0, "limit": 10, "stage": "proposal_development,scoping_complete,proposal_sent", "owner_id": None, "account_id": None, "priority": None, "test_only": False, "search": None, "view_as_user_id": None, "view_as_account_id": None})
 
-    try:
-        result = await list_opportunities(
-            skip=0,
-            limit=10,
-            stage="proposal_development,scoping_complete,proposal_sent",
-            owner_id=None,
-            account_id=None,
-            priority=None,
-            test_only=False,
-            search=None,
-            view_as_user_id=None,
-            view_as_account_id=None,
-            current_user=user,
-        )
-    finally:
-        _db_module._db = None
-
-    # The route translated the comma list into a Mongo $in clause.
-    assert isinstance(coll.last_filter["stage"], dict)
-    assert set(coll.last_filter["stage"]["$in"]) == {
-        "proposal_development",
-        "scoping_complete",
-        "proposal_sent",
-    }
     # All three Sales-Ops-relevant rows come back. closed_won stays
     # out because it was not in the requested set.
     ids = {i["opportunity_id"] for i in result["items"]}
@@ -203,11 +199,10 @@ async def test_stage_filter_accepts_comma_separated_list():
 
 
 @pytest.mark.asyncio
-async def test_stage_filter_strips_whitespace_and_empties():
+async def test_stage_filter_strips_whitespace_and_empties(pg_session, pg_app_client):
     """Comma list parsing trims whitespace and drops empty entries so
     a sloppy query string never produces an empty $in array that
     would silently match nothing."""
-    from routes.opportunities import get_opportunities as list_opportunities
 
     docs = [
         {"opportunity_id": "opp_a", "stage": "proposal_development"},
@@ -215,6 +210,7 @@ async def test_stage_filter_strips_whitespace_and_empties():
     ]
     coll = _FakeOppCollection(docs)
     db = SimpleNamespace(opportunities=coll)
+    await _seed_pg(pg_session, db)
     user = SimpleNamespace(
         user_id="u_synth_so",
         email="cutover-tester@aegisaxiom.test",
@@ -222,30 +218,13 @@ async def test_stage_filter_strips_whitespace_and_empties():
         permissions=["opportunities.view.all"],
     )
 
-    import database as _db_module
-    _db_module._db = db
+    # Postgres port (D42): the list route reads opportunities from Postgres only;
+    # no Mongo db is installed (the old global _db swap also reset other files' mocks).
+    result = await _api(pg_app_client, None, user, "GET", _path("/api/opportunities"), params={"skip": 0, "limit": 10, "stage": "proposal_development, , scoping_complete,", "owner_id": None, "account_id": None, "priority": None, "test_only": False, "search": None, "view_as_user_id": None, "view_as_account_id": None})
 
-    try:
-        await list_opportunities(
-            skip=0,
-            limit=10,
-            stage="proposal_development, , scoping_complete,",
-            owner_id=None,
-            account_id=None,
-            priority=None,
-            test_only=False,
-            search=None,
-            view_as_user_id=None,
-            view_as_account_id=None,
-            current_user=user,
-        )
-    finally:
-        _db_module._db = None
-
-    assert set(coll.last_filter["stage"]["$in"]) == {
-        "proposal_development",
-        "scoping_complete",
-    }
+    # Postgres port (D42): assert on the rows the parsed stage list returns.
+    ids = {i["opportunity_id"] for i in result["items"]}
+    assert ids == {"opp_a", "opp_b"}
 
 
 # ---------------------------------------------------------------------------
@@ -314,7 +293,7 @@ def _build_proposal_db(
 
 
 @pytest.mark.asyncio
-async def test_send_proposal_writes_audit_row(monkeypatch):
+async def test_send_proposal_writes_audit_row(pg_session, pg_app_client, monkeypatch):
     """The handoff to Sales records an audit row. The audit details
     block keeps the opportunity_id, version, and the recipient count
     so an auditor can correlate the row with the proposal snapshot.
@@ -324,7 +303,6 @@ async def test_send_proposal_writes_audit_row(monkeypatch):
     Sales-owned client send recorded by mark-client-sent. See
     docs/sales-ops/PROPOSAL_HANDOFF_AND_SEND_POLICY.md.
     """
-    from routes.proposals import send_proposal
     from models import ProposalSendRequest
 
     captured: list[dict[str, Any]] = []
@@ -351,6 +329,7 @@ async def test_send_proposal_writes_audit_row(monkeypatch):
             "assigned_sales_ops_id": "u_synth_so",
         },
     )
+    await _seed_pg(pg_session, db)
     user = SimpleNamespace(
         user_id="u_synth_sender",
         email="sender@aegisaxiom.test",
@@ -359,12 +338,7 @@ async def test_send_proposal_writes_audit_row(monkeypatch):
     )
 
     body = ProposalSendRequest(sent_to_email=None, notes=None)
-    fresh = await send_proposal(
-        proposal_id=proposal_id,
-        body=body,
-        db=db,
-        current_user=user,
-    )
+    fresh = await _api(pg_app_client, db, user, "POST", _path("/api/sales-ops/proposals/{proposal_id}/send", proposal_id=proposal_id), body=body)
 
     # Status flipped to sent (internal handoff).
     assert fresh["status"] == "sent"
@@ -409,17 +383,16 @@ async def test_send_proposal_writes_audit_row(monkeypatch):
                 f"handoff notification leaks client-delivery phrasing: {phrase!r}"
             )
     # Handoff does not advance the opportunity stage.
-    assert db.opportunities.last_update is None
+    assert (await _pg_opp(pg_session, "opp_synth_audit_001"))["stage"] == "proposal_development"
 
 
 @pytest.mark.asyncio
-async def test_send_proposal_does_not_fail_when_audit_raises(monkeypatch):
+async def test_send_proposal_does_not_fail_when_audit_raises(pg_session, pg_app_client, monkeypatch):
     """Audit-side exceptions must not propagate up and break the
     user's send action. log_action carries its own try/except
     internally; this test substitutes a helper that raises and
     verifies the route still completes successfully via the same
     swallowing behavior."""
-    from routes.proposals import send_proposal
     from models import ProposalSendRequest
 
     async def _failing_audit(**_kwargs):
@@ -446,6 +419,7 @@ async def test_send_proposal_does_not_fail_when_audit_raises(monkeypatch):
         },
         None,
     )
+    await _seed_pg(pg_session, db)
     user = SimpleNamespace(
         user_id="u_synth_sender2",
         email="sender2@aegisaxiom.test",
@@ -454,22 +428,16 @@ async def test_send_proposal_does_not_fail_when_audit_raises(monkeypatch):
     )
 
     body = ProposalSendRequest(sent_to_email=None, notes=None)
-    fresh = await send_proposal(
-        proposal_id=proposal_id,
-        body=body,
-        db=db,
-        current_user=user,
-    )
+    fresh = await _api(pg_app_client, db, user, "POST", _path("/api/sales-ops/proposals/{proposal_id}/send", proposal_id=proposal_id), body=body)
     assert fresh["status"] == "sent"
 
 
 @pytest.mark.asyncio
-async def test_regenerate_proposal_writes_audit_row(monkeypatch):
+async def test_regenerate_proposal_writes_audit_row(pg_session, pg_app_client, monkeypatch):
     """Regenerate is the other write path the cutover wants to track.
     The audit row carries the new version number and the source
     content hash so the auditor can confirm the regenerated content
     matches the SOW at that point in time."""
-    from routes.proposals import regenerate_proposal
     from services.proposal_generation import generate_proposal_content as _real_gen
 
     captured: list[dict[str, Any]] = []
@@ -513,6 +481,7 @@ async def test_regenerate_proposal_writes_audit_row(monkeypatch):
             }]),
         ),
     )
+    await _seed_pg(pg_session, db)
     user = SimpleNamespace(
         user_id="u_synth_regen",
         email="regen@aegisaxiom.test",
@@ -520,9 +489,7 @@ async def test_regenerate_proposal_writes_audit_row(monkeypatch):
         permissions=["sales_ops.proposal.edit"],
     )
 
-    fresh = await regenerate_proposal(
-        proposal_id=proposal_id, db=db, current_user=user,
-    )
+    fresh = await _api(pg_app_client, db, user, "POST", _path("/api/sales-ops/proposals/{proposal_id}/regenerate", proposal_id=proposal_id))
     assert fresh["version"] == 2
     assert len(captured) == 1
     row = captured[0]
@@ -746,13 +713,12 @@ def test_handoff_stage_set_includes_expected_stages():
 
 
 @pytest.mark.asyncio
-async def test_handoff_does_not_advance_opportunity_stage(monkeypatch):
+async def test_handoff_does_not_advance_opportunity_stage(pg_session, pg_app_client, monkeypatch):
     """Internal handoff to Sales must not change the opportunity stage.
     The Sales-owned mark-client-sent action is the only path that
     advances stage to proposal_sent. Locks the policy decision so a
     future refactor cannot drift stage advance back into /send.
     """
-    from routes.proposals import send_proposal
     from models import ProposalSendRequest
 
     async def _noop_audit(**_kwargs):
@@ -776,6 +742,7 @@ async def test_handoff_does_not_advance_opportunity_stage(monkeypatch):
             "assigned_sales_ops_id": "u_so",
         },
     )
+    await _seed_pg(pg_session, db)
     user = SimpleNamespace(
         user_id="u_sender",
         email="sender@aegisaxiom.test",
@@ -783,23 +750,16 @@ async def test_handoff_does_not_advance_opportunity_stage(monkeypatch):
         permissions=["sales_ops.proposal.send"],
     )
 
-    fresh = await send_proposal(
-        proposal_id="prop_synth_stage_no_advance",
-        body=ProposalSendRequest(sent_to_email=None, notes=None),
-        db=db,
-        current_user=user,
-    )
+    fresh = await _api(pg_app_client, db, user, "POST", _path("/api/sales-ops/proposals/{proposal_id}/send", proposal_id="prop_synth_stage_no_advance"), body=ProposalSendRequest(sent_to_email=None, notes=None))
 
     assert fresh["stage_advanced"] is False
-    # Opportunity collection saw no update from the handoff.
-    assert db.opportunities.last_update is None
     # Opportunity stage in storage is unchanged.
-    stored = await db.opportunities.find_one({"opportunity_id": "opp_synth_stage_no_advance"})
+    stored = await _pg_opp(pg_session, "opp_synth_stage_no_advance")
     assert stored["stage"] == "proposal_development"
 
 
 @pytest.mark.asyncio
-async def test_mark_client_sent_writes_audit_advances_stage(monkeypatch):
+async def test_mark_client_sent_writes_audit_advances_stage(pg_session, pg_app_client, monkeypatch):
     """Mark-client-sent is the Sales-owned action that records the
     external delivery already happened outside AEGISAXIOM. It must:
 
@@ -811,7 +771,6 @@ async def test_mark_client_sent_writes_audit_advances_stage(monkeypatch):
       - Advance the parent opportunity from proposal_development to
         proposal_sent.
     """
-    from routes.proposals import mark_proposal_client_sent
     from models import MarkClientSentRequest
 
     captured: list[dict[str, Any]] = []
@@ -837,6 +796,7 @@ async def test_mark_client_sent_writes_audit_advances_stage(monkeypatch):
             "opportunity_owner_id": "u_owner",
         },
     )
+    await _seed_pg(pg_session, db)
     user = SimpleNamespace(
         user_id="u_sales_rep",
         email="rep@aegisaxiom.test",
@@ -850,12 +810,7 @@ async def test_mark_client_sent_writes_audit_advances_stage(monkeypatch):
         external_proposal_url="https://docs.google.com/document/d/external/edit",
         external_pdf_url=None,
     )
-    fresh = await mark_proposal_client_sent(
-        proposal_id=proposal_id,
-        body=body,
-        db=db,
-        current_user=user,
-    )
+    fresh = await _api(pg_app_client, db, user, "POST", _path("/api/sales-ops/proposals/{proposal_id}/mark-client-sent", proposal_id=proposal_id), body=body)
 
     # Status advanced and metadata stamped.
     assert fresh["status"] == "client_sent"
@@ -879,15 +834,14 @@ async def test_mark_client_sent_writes_audit_advances_stage(monkeypatch):
     assert row["details"]["stage_advanced"] is True
     assert row["details"]["has_delivery_method"] is True
     # Opportunity stage advanced to proposal_sent.
-    stored = await db.opportunities.find_one({"opportunity_id": "opp_synth_client_sent_001"})
+    stored = await _pg_opp(pg_session, "opp_synth_client_sent_001")
     assert stored["stage"] == "proposal_sent"
 
 
 @pytest.mark.asyncio
-async def test_mark_client_sent_advances_from_scoping_complete(monkeypatch):
+async def test_mark_client_sent_advances_from_scoping_complete(pg_session, pg_app_client, monkeypatch):
     """The stage advance fires from scoping_complete as well as from
     proposal_development."""
-    from routes.proposals import mark_proposal_client_sent
     from models import MarkClientSentRequest
 
     async def _noop_audit(**_kwargs):
@@ -907,6 +861,7 @@ async def test_mark_client_sent_advances_from_scoping_complete(monkeypatch):
             "stage": "scoping_complete",
         },
     )
+    await _seed_pg(pg_session, db)
     user = SimpleNamespace(
         user_id="u_rep",
         email="rep@aegisaxiom.test",
@@ -914,24 +869,18 @@ async def test_mark_client_sent_advances_from_scoping_complete(monkeypatch):
         permissions=["sales_ops.proposal.mark_client_sent"],
     )
 
-    fresh = await mark_proposal_client_sent(
-        proposal_id="prop_sc",
-        body=MarkClientSentRequest(),
-        db=db,
-        current_user=user,
-    )
+    fresh = await _api(pg_app_client, db, user, "POST", _path("/api/sales-ops/proposals/{proposal_id}/mark-client-sent", proposal_id="prop_sc"), body=MarkClientSentRequest())
 
     assert fresh["stage_advanced"] is True
-    stored = await db.opportunities.find_one({"opportunity_id": "opp_sc"})
+    stored = await _pg_opp(pg_session, "opp_sc")
     assert stored["stage"] == "proposal_sent"
 
 
 @pytest.mark.asyncio
-async def test_mark_client_sent_does_not_advance_from_other_stages(monkeypatch):
+async def test_mark_client_sent_does_not_advance_from_other_stages(pg_session, pg_app_client, monkeypatch):
     """The stage advance is bounded to proposal_development and
     scoping_complete. From any other stage the opportunity is left
     alone. Closed states must never be reopened by a Sales action."""
-    from routes.proposals import mark_proposal_client_sent
     from models import MarkClientSentRequest
 
     async def _noop_audit(**_kwargs):
@@ -952,6 +901,7 @@ async def test_mark_client_sent_does_not_advance_from_other_stages(monkeypatch):
                 "stage": current_stage,
             },
         )
+        await _seed_pg(pg_session, db)
         user = SimpleNamespace(
             user_id="u_rep",
             email="rep@aegisaxiom.test",
@@ -959,12 +909,7 @@ async def test_mark_client_sent_does_not_advance_from_other_stages(monkeypatch):
             permissions=["sales_ops.proposal.mark_client_sent"],
         )
 
-        fresh = await mark_proposal_client_sent(
-            proposal_id=f"prop_{current_stage}",
-            body=MarkClientSentRequest(),
-            db=db,
-            current_user=user,
-        )
+        fresh = await _api(pg_app_client, db, user, "POST", _path("/api/sales-ops/proposals/{proposal_id}/mark-client-sent", proposal_id=f"prop_{current_stage}"), body=MarkClientSentRequest())
 
         assert fresh["stage_advanced"] is False, (
             f"stage_advanced unexpectedly True from {current_stage}"
@@ -1962,11 +1907,10 @@ def _build_lifecycle_db(proposal_doc: dict, opportunity_doc: dict | None = None,
 
 
 @pytest.mark.asyncio
-async def test_create_proposal_writes_creation_audit_row(monkeypatch):
+async def test_create_proposal_writes_creation_audit_row(pg_session, pg_app_client, monkeypatch):
     """POST /opportunities/{id}/proposal writes an audit row under
     sales_ops.proposal.created so the activity feed records the
     first row in the proposal lifecycle."""
-    from routes.proposals import create_proposal
     from models import ProposalCreate
 
     captured: list[dict[str, Any]] = []
@@ -2001,6 +1945,7 @@ async def test_create_proposal_writes_creation_audit_row(monkeypatch):
             insert_one=AsyncMock(),
         ),
     )
+    await _seed_pg(pg_session, db)
     user = SimpleNamespace(
         user_id="u_synth_create",
         email="creator@aegisaxiom.test",
@@ -2009,16 +1954,14 @@ async def test_create_proposal_writes_creation_audit_row(monkeypatch):
     )
 
     body = ProposalCreate(sow_ids=[sow_id])
-    proposal = await create_proposal(
-        opportunity_id=opp_id, body=body, db=db, current_user=user,
-    )
+    proposal = await _api(pg_app_client, db, user, "POST", _path("/api/sales-ops/opportunities/{opportunity_id}/proposal", opportunity_id=opp_id), body=body)
 
-    assert proposal.proposal_id.startswith("prop_")
+    assert proposal["proposal_id"].startswith("prop_")
     assert len(captured) == 1
     row = captured[0]
     assert row["action"] == "sales_ops.proposal.created"
     assert row["resource_type"] == "proposal"
-    assert row["resource_id"] == proposal.proposal_id
+    assert row["resource_id"] == proposal["proposal_id"]
     assert row["details"]["opportunity_id"] == opp_id
     assert row["details"]["sow_ids_count"] == 1
     assert row["details"]["version"] == 1
@@ -2026,13 +1969,12 @@ async def test_create_proposal_writes_creation_audit_row(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_regenerate_is_idempotent_on_unchanged_hash(monkeypatch):
+async def test_regenerate_is_idempotent_on_unchanged_hash(pg_session, pg_app_client, monkeypatch):
     """The regenerate route compares the new generation_source_hash
     against the stored hash. When equal, the route returns
     no_op=True with reason=source_unchanged, the proposal version
     does NOT bump, no snapshot row is written, and no content
     overwrite happens."""
-    from routes.proposals import regenerate_proposal
     from services.proposal_generation import generate_proposal_content as real_gen
 
     captured: list[dict[str, Any]] = []
@@ -2076,6 +2018,7 @@ async def test_regenerate_is_idempotent_on_unchanged_hash(monkeypatch):
     }
 
     db = _build_lifecycle_db(proposal_doc, opportunity, [sow_doc])
+    await _seed_pg(pg_session, db)
     user = SimpleNamespace(
         user_id="u_synth_regen",
         email="regen@aegisaxiom.test",
@@ -2083,9 +2026,7 @@ async def test_regenerate_is_idempotent_on_unchanged_hash(monkeypatch):
         permissions=["sales_ops.proposal.edit"],
     )
 
-    fresh = await regenerate_proposal(
-        proposal_id="prop_synth_idem", db=db, current_user=user,
-    )
+    fresh = await _api(pg_app_client, db, user, "POST", _path("/api/sales-ops/proposals/{proposal_id}/regenerate", proposal_id="prop_synth_idem"))
 
     # No-op envelope.
     assert fresh.get("no_op") is True
@@ -2103,12 +2044,11 @@ async def test_regenerate_is_idempotent_on_unchanged_hash(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_regenerate_writes_version_snapshot_before_overwrite(monkeypatch):
+async def test_regenerate_writes_version_snapshot_before_overwrite(pg_session, pg_app_client, monkeypatch):
     """When the source hash differs, the regenerate route snapshots
     the prior content into db.proposal_versions before the update.
     The snapshot carries reason=regenerated and the previous
     version's metadata."""
-    from routes.proposals import regenerate_proposal
 
     async def _noop_audit(**_kwargs):
         return None
@@ -2141,6 +2081,7 @@ async def test_regenerate_writes_version_snapshot_before_overwrite(monkeypatch):
         "executive_summary": "synth",
     }
     db = _build_lifecycle_db(proposal_doc, opportunity, [sow_doc])
+    await _seed_pg(pg_session, db)
     user = SimpleNamespace(
         user_id="u_synth_snap",
         email="snap@aegisaxiom.test",
@@ -2148,9 +2089,7 @@ async def test_regenerate_writes_version_snapshot_before_overwrite(monkeypatch):
         permissions=["sales_ops.proposal.edit"],
     )
 
-    fresh = await regenerate_proposal(
-        proposal_id="prop_synth_snap", db=db, current_user=user,
-    )
+    fresh = await _api(pg_app_client, db, user, "POST", _path("/api/sales-ops/proposals/{proposal_id}/regenerate", proposal_id="prop_synth_snap"))
 
     assert fresh.get("version") == 2
     assert fresh.get("no_op") is False

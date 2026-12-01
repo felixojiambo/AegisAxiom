@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 
 from database import get_db
 from db.session import get_session
+from repositories.resource_types import ResourceTypesRepository
 from repositories.users import UserRepository
 from auth_helper import get_current_user, has_perm
 from models import UserResourceTypeAssignment
@@ -75,15 +76,13 @@ async def assign_resource_type_to_user(
     # (The frontend sends name as the ID since default_resource_types uses name as key)
     resource_type_name = "Unknown"
 
-    default_rt = await db.default_resource_types.find_one(
-        {"name": assignment.resource_type_id},
-        {"_id": 0, "name": 1}
-    )
+    default_rt = await ResourceTypesRepository(pg).get_resource_type(assignment.resource_type_id)
 
     if default_rt:
-        resource_type_name = default_rt.get("name", "Unknown")
+        resource_type_name = default_rt.name or "Unknown"
     else:
         # Fallback: Look in contracts collection for the resource type by id
+        # contracts_legacy_read (Mongo; deleted in Phase 4a, when contracts migrate): resource type name from a contract's embedded resource_types. Read-only. (Phase 3 D10)
         sample_contract = await db.contracts.find_one(
             {"resource_types.id": assignment.resource_type_id},
             {"_id": 0, "resource_types": 1}

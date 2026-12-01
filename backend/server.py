@@ -583,18 +583,8 @@ async def on_startup():
             logger.info("Skipping MongoDB startup index creation because SKIP_STARTUP_INDEXES=true")
         else:
             try:
-                await db.accounts.create_index("account_id", unique=True)
-                await db.accounts.create_index("zoho_account_id", sparse=True)
-                await db.deals.create_index("deal_id", unique=True)
-                await db.deals.create_index("account_id")
-                await db.deals.create_index("deal_owner_id")
-                await db.deals.create_index("assigned_sales_rep_id", sparse=True)
-                await db.deals.create_index("zoho_deal_id", sparse=True)
-                await db.commissions.create_index("commission_id", unique=True)
-                await db.commissions.create_index("deal_id")
-                await db.commissions.create_index("user_id")
-                await db.products.create_index("product_id", unique=True)
-                await db.products.create_index("product_type")
+                # Phase 3a: accounts/deals/commissions/products/dashboards/opportunities/distributors
+                # indexes live in alembic 0006_crm_sales_core (plan §A7); their create_index calls are gone.
                 await db.invoices.create_index("invoice_id", unique=True)
                 await db.invoices.create_index("account_id")
                 await db.invoices.create_index("invoice_number", sparse=True)
@@ -661,8 +651,6 @@ async def on_startup():
                 await db.pm_templates.create_index("template_id", unique=True)
                 await db.pm_templates.create_index("project_type")
 
-                await db.dashboards.create_index("dashboard_id", unique=True)
-                await db.dashboards.create_index([("user_id", 1), ("order", 1)])
                 await db.capacity_health_rules.create_index("rule_id", unique=True)
 
                 await db.ai_usage.create_index([("created_at", -1)])
@@ -672,7 +660,6 @@ async def on_startup():
                 await db.ai_model_config.create_index("key", unique=True)
                 await db.ai_model_pricing.create_index("model", unique=True)
 
-                await db.opportunities.create_index("tracking_number", unique=True, sparse=True)
 
                 await db.ai_employee_knowledge.create_index([("employee_id", 1), ("module_number", 1)])
                 await db.ai_employee_knowledge.create_index([("employee_id", 1), ("tags", 1)])
@@ -906,8 +893,6 @@ async def on_startup():
                 await db.hardware_material_requests.create_index([("deleted_at", 1), ("status", 1)])
                 await db.hardware_material_requests.create_index([("deleted_at", 1), ("opportunity_id", 1)])
                 await db.hardware_material_requests.create_index([("deleted_at", 1), ("distributor_id", 1)])
-                await db.distributors.create_index([("name", 1)], unique=True)
-                await db.distributors.create_index([("deleted_at", 1), ("status", 1)])
             logger.info("Workflow rules engine initialized")
         except Exception as e:
             logger.warning(f"Workflow rules engine startup failed (non-fatal): {e}")

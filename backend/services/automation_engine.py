@@ -16,6 +16,16 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+
+async def _load_opportunity(opportunity_id: str):
+    """The opportunity as the Mongo document was: stored keys only (``exclude_none``),
+    deleted rows included (the Mongo reads had no soft-delete filter). Phase 3a D13."""
+    from db.session import get_sessionmaker
+    from repositories.opportunities import OpportunitiesRepository
+    async with get_sessionmaker()() as pg:
+        opp = await OpportunitiesRepository(pg).get_opportunity(opportunity_id, include_deleted=True)
+    return opp.model_dump(exclude_none=True) if opp else None
+
 class AutomationEngine:
     """Evaluates automation rules and triggers alerts/actions"""
     
@@ -29,7 +39,7 @@ class AutomationEngine:
         Returns list of triggered alerts with SOW context.
         """
         # Fetch opportunity data
-        opportunity = await self.db.opportunities.find_one({"opportunity_id": opportunity_id}, {"_id": 0})
+        opportunity = await _load_opportunity(opportunity_id)
         if not opportunity:
             logger.warning(f"Opportunity {opportunity_id} not found")
             return []
@@ -419,14 +429,13 @@ class AutomationEngine:
         
         # User assignment load
         elif field == "assignee_opportunity_count":
-            assigned_to = opportunity.get("assigned_to")
-            if assigned_to:
-                # Count total opportunities assigned to this user in active stages
-                count = self.db.opportunities.count_documents({
-                    "assigned_to": assigned_to,
-                    "stage": {"$in": ["discovery", "proposal_development", "negotiation"]}
-                })
-                return count
+            # KD3 (Phase 3 D29; owner: whoever retires this module). The Mongo code was a
+            # count_documents on opportunities ({"assigned_to": ..., "stage": {"$in":
+            # ["discovery", "proposal_development", "negotiation"]}}) WITHOUT await, so it
+            # returned a coroutine, filtered on `assigned_to` (not an opportunity field: no
+            # writer stores it) and on stages outside OPPORTUNITY_STAGES. Because no
+            # opportunity carries `assigned_to`, that branch was unreachable and the
+            # observable result was always 0. Not ported; returns that 0 explicitly.
             return 0
         
         return None
@@ -640,7 +649,7 @@ class AutomationEngine:
             }
         """
         # Fetch opportunity and SOW
-        opportunity = await self.db.opportunities.find_one({"opportunity_id": opportunity_id}, {"_id": 0})
+        opportunity = await _load_opportunity(opportunity_id)
         sow = await self.db.opportunity_sows.find_one({"sow_id": sow_id}, {"_id": 0})
         
         if not opportunity or not sow:
@@ -693,31 +702,18 @@ async def check_expected_completion_auto_progress(db: AsyncIOMotorClient, opport
     """
     Built-in automation: When Expected Completion Date is filled, move SOW to 'In Progress'
     """
-    sow = await db.opportunities.find_one(
-        {"opportunity_id": opportunity_id, "sows.sow_id": sow_id},
-        {"_id": 0, "sows.$": 1}
-    )
-    
-    if sow and sow.get("sows"):
-        sow_data = sow["sows"][0]
-        
-        # Check if expected_completion_date is filled and status is 'not_started'
-        if sow_data.get("expected_completion_date") and sow_data.get("status") == "not_started":
-            # Auto-advance to 'in_progress'
-            await db.opportunities.update_one(
-                {"opportunity_id": opportunity_id, "sows.sow_id": sow_id},
-                {"$set": {"sows.$.status": "in_progress"}}
-            )
-            logger.info(f"🤖 AUTO-PROGRESS: SOW {sow_id} moved to 'In Progress' (Expected Completion Date filled)")
-            return True
-    
+    # KD2 (Phase 3 D29; owner: whoever retires this module). The Mongo code read and
+    # updated an embedded `opportunities.sows` array (`{"sows.sow_id": sow_id}`, `sows.$`)
+    # that no writer populates (SOWs live in `opportunity_sows`). The find matched
+    # nothing, the update never ran, and the function always returned False. Not
+    # ported (no `sows` column, D33(1)); returns that False explicitly.
     return False
 
 async def check_all_fields_complete_automation(db: AsyncIOMotorClient, opportunity_id: str):
     """
     Built-in automation: When all required fields complete, trigger notification
     """
-    opportunity = await db.opportunities.find_one({"opportunity_id": opportunity_id}, {"_id": 0})
+    opportunity = await _load_opportunity(opportunity_id)
     if not opportunity:
         return False
     

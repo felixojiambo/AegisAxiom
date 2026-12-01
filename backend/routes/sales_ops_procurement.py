@@ -9,6 +9,8 @@ from datetime import datetime, timezone, timedelta
 from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
 from db.session import get_session
+from repositories.opportunities import OpportunitiesRepository
+from repositories.products import ProductsRepository
 from repositories.users import UserRepository
 from auth_helper import get_current_user, has_perm
 from middleware.ai_authz import require_ai_permission
@@ -177,6 +179,7 @@ async def create_contractor_service(
     business_id: str,
     data: dict,
     db=Depends(get_db),
+    pg: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user)
 ):
     """
@@ -266,7 +269,7 @@ async def create_contractor_service(
     }
     
     # Insert product into Products & Services
-    await db.products.insert_one(product_doc)
+    await ProductsRepository(pg).create_product(product_doc)
     
     # Add service reference to contractor business
     await db.contractor_businesses.update_one(
@@ -324,6 +327,7 @@ async def approve_contractor_service(
     service_id: str,
     data: dict,
     db=Depends(get_db),
+    pg: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user)
 ):
     """
@@ -380,10 +384,9 @@ async def approve_contractor_service(
         product_id = service.get("product_id")
         recurrency = service.get("recurrency", "monthly")
         
-        await db.products.update_one(
-            {"product_id": product_id},
+        await ProductsRepository(pg).update_product(
+            product_id,
             {
-                "$set": {
                     "msp_pricing": {recurrency: sell_price},
                     "approval_status": "approved",
                     "approved_by": current_user.user_id,
@@ -391,7 +394,6 @@ async def approve_contractor_service(
                     "is_active": True,  # Activate product
                     "updated_at": datetime.now(timezone.utc)
                 }
-            }
         )
         logger.info(f"Product {product_id} activated in Products & Services with sell price ${sell_price}")
         
@@ -400,15 +402,13 @@ async def approve_contractor_service(
         
         # Mark product as rejected in Products & Services
         product_id = service.get("product_id")
-        await db.products.update_one(
-            {"product_id": product_id},
+        await ProductsRepository(pg).update_product(
+            product_id,
             {
-                "$set": {
                     "approval_status": "rejected",
                     "is_active": False,
                     "updated_at": datetime.now(timezone.utc)
                 }
-            }
         )
     
     # Update contractor business service
@@ -435,6 +435,7 @@ async def create_resource_assignment(
     opportunity_id: str,
     data: dict,
     db=Depends(get_db),
+    pg: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user)
 ):
     """Assign a contractor/resource to an opportunity with full contract configuration."""
@@ -442,10 +443,7 @@ async def create_resource_assignment(
         raise HTTPException(status_code=403, detail="Insufficient permissions")
 
     # Verify opportunity exists
-    opportunity = await db.opportunities.find_one(
-        {"opportunity_id": opportunity_id},
-        {"_id": 0}
-    )
+    opportunity = await OpportunitiesRepository(pg).get_opportunity(opportunity_id, include_deleted=True)
     if not opportunity:
         raise HTTPException(status_code=404, detail="Opportunity not found")
     
@@ -461,7 +459,7 @@ async def create_resource_assignment(
     assignment_doc = {
         "assignment_id": assignment_id,
         "opportunity_id": opportunity_id,
-        "opportunity_name": opportunity.get("name"),
+        "opportunity_name": opportunity.name,
         "resource_type_id": data.get("resource_type_id"),
         "resource_type_name": data.get("resource_type_name"),
         
@@ -592,6 +590,7 @@ async def create_line_item(
     opportunity_id: str,
     data: dict,
     db=Depends(get_db),
+    pg: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user)
 ):
     """Add a material, hardware, or wholesale MRR item to an opportunity."""
@@ -599,10 +598,7 @@ async def create_line_item(
         raise HTTPException(status_code=403, detail="Insufficient permissions")
 
     # Verify opportunity exists
-    opportunity = await db.opportunities.find_one(
-        {"opportunity_id": opportunity_id},
-        {"_id": 0}
-    )
+    opportunity = await OpportunitiesRepository(pg).get_opportunity(opportunity_id, include_deleted=True)
     if not opportunity:
         raise HTTPException(status_code=404, detail="Opportunity not found")
     
@@ -710,6 +706,7 @@ async def create_referral_agreement(
     opportunity_id: str,
     data: dict,
     db=Depends(get_db),
+    pg: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user)
 ):
     """Upload and track a referral MRR agreement."""
@@ -717,10 +714,7 @@ async def create_referral_agreement(
         raise HTTPException(status_code=403, detail="Insufficient permissions")
 
     # Verify opportunity exists
-    opportunity = await db.opportunities.find_one(
-        {"opportunity_id": opportunity_id},
-        {"_id": 0}
-    )
+    opportunity = await OpportunitiesRepository(pg).get_opportunity(opportunity_id, include_deleted=True)
     if not opportunity:
         raise HTTPException(status_code=404, detail="Opportunity not found")
 
@@ -734,9 +728,9 @@ async def create_referral_agreement(
     agreement_doc = {
         "agreement_id": agreement_id,
         "opportunity_id": opportunity_id,
-        "opportunity_name": opportunity.get("name"),
-        "account_id": opportunity.get("account_id"),
-        "account_name": opportunity.get("account_name"),
+        "opportunity_name": opportunity.name,
+        "account_id": opportunity.account_id,
+        "account_name": opportunity.account_name,
         "agreement_name": data.get("agreement_name"),
         "partner_name": data.get("partner_name"),
         "agreement_term_years": term_years,
@@ -1546,6 +1540,7 @@ async def _load_sourcing_request_or_404(db, sourcing_request_id: str) -> dict:
 async def create_procurement_sourcing_request(
     data: dict,
     db=Depends(get_db),
+    pg: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
 ):
     """Submit a BOM for procurement sourcing.
@@ -1572,9 +1567,7 @@ async def create_procurement_sourcing_request(
     if not opportunity_id:
         raise HTTPException(status_code=400, detail="opportunity_id required")
 
-    opp = await db.opportunities.find_one(
-        {"opportunity_id": opportunity_id}, {"_id": 0}
-    )
+    opp = await OpportunitiesRepository(pg).get_opportunity(opportunity_id, include_deleted=True)
     if not opp:
         raise HTTPException(status_code=404, detail="Opportunity not found")
 

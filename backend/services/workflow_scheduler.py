@@ -65,6 +65,18 @@ async def scan_date_field_triggers() -> None:
         collection = config["collection"]
         id_field = config["id_field"]
 
+        # Phase 3 D27: a module whose collection is on Postgres has no Mongo
+        # records to scan; skip loudly instead of scanning a dead collection.
+        # (KD1, owned by Phase 8: this scan compares a datetime window with date
+        # fields stored as strings, so it never matched for them anyway.)
+        from db.migrated_collections import migrated_in
+        if migrated_in(collection) is not None:
+            logger.warning(
+                f"Date-trigger scan skipped for rule {rule.get('rule_id')}: module '{module}' "
+                f"collection '{collection}' is on PostgreSQL (Phase {migrated_in(collection)})"
+            )
+            continue
+
         # Calculate offset in minutes
         multipliers = {"minutes": 1, "hours": 60, "days": 1440}
         offset_minutes = offset_value * multipliers.get(offset_unit, 1440)
