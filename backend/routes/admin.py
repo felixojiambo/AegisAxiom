@@ -549,22 +549,6 @@ async def approve_partner(app_id: str, request: Request, current_user=Depends(ge
             "created_at": datetime.now(timezone.utc),
         }
     )
-    await UserRepository(pg).create_user(
-        {
-            "user_id": user_id,
-            "email": app["email"].lower(),
-            "name": app["contact_name"],
-            "role": "agent",
-            "account_id": account_id,
-            "picture": None,
-            "is_active": False,
-            "is_email_verified": False,
-            "password_hash": None,
-            "invite_token": invite_token,
-            "zoho_contact_id": None,
-            "created_at": datetime.now(timezone.utc),
-        }
-    )
     await PartnerApplicationsRepository(pg).review(
         app_id, status="approved", reviewed_by=current_user.user_id, at=datetime.now(timezone.utc))
     frontend_url = get_frontend_url(request)
