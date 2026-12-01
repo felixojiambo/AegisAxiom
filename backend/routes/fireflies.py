@@ -17,7 +17,12 @@ from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
 from pydantic import BaseModel, Field
 from typing import Optional
+from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
+from db.session import get_session
+from repositories.accounts import AccountsRepository
+from repositories.contacts import ContactsRepository
+from repositories.opportunities import OpportunitiesRepository
 from auth_helper import get_current_user, has_perm
 from services.fireflies_service import (
     FIREFLIES_ERR_API,
@@ -739,44 +744,39 @@ async def get_billing_prefill(
     opportunity_id: str,
     db=Depends(get_db),
     current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session),
 ):
     """Pre-fill billing contact info from the opportunity's account and primary contact."""
     if not has_perm(current_user, "sales_ops.solutions_design.create"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
 
     # Look up the opportunity
-    opportunity = await db.opportunities.find_one(
-        {"opportunity_id": opportunity_id}, {"_id": 0}
-    )
+    opportunity = await OpportunitiesRepository(pg).get_opportunity(opportunity_id, include_deleted=True)
     if not opportunity:
         raise HTTPException(status_code=404, detail="Opportunity not found")
 
-    account_id = opportunity.get("account_id")
+    account_id = opportunity.account_id
     if not account_id:
         raise HTTPException(status_code=404, detail="No account linked to this opportunity")
 
     # Look up the account
-    account = await db.accounts.find_one(
-        {"account_id": account_id}, {"_id": 0}
-    )
+    account = await AccountsRepository(pg).get_account(account_id)
     if not account:
         raise HTTPException(status_code=404, detail="Account not found")
 
-    billing_email = account.get("email", "")
-    billing_phone = account.get("phone", "")
+    billing_email = account.email if account.email is not None else ""
+    billing_phone = account.phone if account.phone is not None else ""
     contact_name = ""
     contact_title = ""
 
     # Try to find the primary contact for this account
-    primary_contact = await db.contacts.find_one(
-        {"account_id": account_id, "is_primary": True}, {"_id": 0}
-    )
+    primary_contact = await ContactsRepository(pg).get_primary_contact(account_id)
 
     if primary_contact:
-        billing_email = primary_contact.get("email") or billing_email
-        billing_phone = primary_contact.get("phone") or billing_phone
-        contact_name = primary_contact.get("name", "")
-        contact_title = primary_contact.get("title", "")
+        billing_email = primary_contact.email or billing_email
+        billing_phone = primary_contact.phone or billing_phone
+        contact_name = primary_contact.name if primary_contact.name is not None else ""
+        contact_title = primary_contact.title if primary_contact.title is not None else ""
 
     return {
         "billing_account_email": billing_email,
@@ -825,6 +825,7 @@ async def finalize_sow(
     force: bool = False,
     db=Depends(get_db),
     current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session),
 ):
     """Finalize SOW: generate Assumptions & Risks, create Google Doc, share with client.
 
@@ -935,11 +936,11 @@ async def finalize_sow(
         )
 
     # Load opportunity
-    opportunity = await db.opportunities.find_one(
-        {"opportunity_id": req.opportunity_id}, {"_id": 0}
-    )
-    if not opportunity:
+    _opp = await OpportunitiesRepository(pg).get_opportunity(req.opportunity_id, include_deleted=True)
+    if not _opp:
         raise HTTPException(status_code=404, detail="Opportunity not found")
+    # Stored keys only, as the Mongo document was (consumers use .get(k, default)).
+    opportunity = _opp.model_dump(exclude_none=True)
 
     # Step 1: AI-generate Assumptions & Risks
     smart_summary = "\n".join([

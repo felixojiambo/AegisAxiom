@@ -2,22 +2,28 @@
 Seed test products with item_category for SOW testing.
 """
 import asyncio
-from motor.motor_asyncio import AsyncIOMotorClient
 import os
 from uuid import uuid4
 from datetime import datetime, timezone
 
-MONGO_URL = os.environ.get('MONGO_URL')
-DB_NAME = os.environ.get('DB_NAME', 'simplimeta')
+from repositories.products import ProductsRepository
 
 async def seed_products():
-    client = AsyncIOMotorClient(MONGO_URL)
-    db = client[DB_NAME]
+    """Seed SOW test products (Postgres, Phase 3a)."""
+    from db.session import get_sessionmaker
+    async with get_sessionmaker()() as _pg:
+        async with _pg.begin():
+            await _seed_products(_pg)
+
+
+async def _seed_products(pg):
+    repo = ProductsRepository(pg)
     
     now = datetime.now(timezone.utc).isoformat()
     
     # Clear existing test products to avoid duplicates
-    await db.products.delete_many({"sku": {"$regex": "^(MAT-|HW-|PROD-)"}})
+    # Was the anchored $regex ^(MAT-|HW-|PROD-) on sku: a prefix match (census §3).
+    await repo.delete_products_with_sku_prefixes(["MAT-", "HW-", "PROD-"])
     
     # Materials for Field Services
     materials = [
@@ -166,12 +172,11 @@ async def seed_products():
     
     # Insert products with proper schema
     for product in all_products:
-        await db.products.insert_one(product)
+        await repo.create_product(product)
         print(f"  ✓ {product['name']} ({product['item_category']})")
     
     print(f"\n✅ Product seeding complete! Total: {len(all_products)} products")
-    
-    client.close()
+
 
 if __name__ == "__main__":
     asyncio.run(seed_products())

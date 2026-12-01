@@ -53,7 +53,13 @@ phase that adds or removes one):**
 | `ai_employees_legacy_read` | `db.ai_employees` (`auth_helper.py`) | Phase 8 |
 | `tenant_app_grants_legacy_read` | `db.tenant_app_grants` (`middleware/tenant_scoping.py`) | Phase 8 |
 | `app_registry_legacy_read` | `db.app_registry` (`middleware/tenant_scoping.py`) | Phase 8 |
-| `contracts_legacy_read` | `db.contracts` (`auth_helper.py`: contractor scope in `get_deal_filter`, `get_account_filter`, `get_invoice_filter`, `get_job_filter`, `get_project_filter` ×2; annotated 2026-11-28, Phase 3 D30) | Phase 4a |
+| `contracts_legacy_read` | `db.contracts` (`auth_helper.py`: contractor scope in `_contractor_account_ids` (serves `get_deal_scope` + `get_account_scope`; the `get_deal_filter`/`get_account_filter` dict builders were deleted in Phase 3a step 4), `get_invoice_filter`, `get_job_filter`, `get_project_filter` ×2; annotated 2026-11-28, Phase 3 D30. `routes/user_resource_types.py` resource-type name fallback; annotated Phase 3a step 4, D10) | Phase 4a |
+| `contracts_legacy_write` | `db.contracts` delete_many (`routes/crm.py` delete_account cascade) and insert_one (`routes/opportunities.py` convert_opportunity_to_deal), via `services/crm_legacy_shims.py` (Phase 3 D14) | Phase 4a |
+| `invoices_legacy_write` | `db.invoices` delete_many (`routes/crm.py` delete_account, delete_deal cascades), via `services/crm_legacy_shims.py` (D14) | Phase 4b |
+| `field_jobs_legacy_write` | `db.field_jobs` delete_many (`routes/crm.py` delete_account cascade), via `services/crm_legacy_shims.py` (D14) | Phase 5 |
+| `opportunity_sows_legacy_read` | `db.opportunity_sows` (`routes/opportunities.py` convert_opportunity_to_deal), via `services/crm_legacy_shims.py` (D15) | Phase 3b |
+| `opportunity_resource_assignments_legacy_read` | `db.opportunity_resource_assignments` (`routes/opportunities.py` convert_opportunity_to_deal), via `services/crm_legacy_shims.py` (D6) | Phase 6 |
+| `hardware_material_requests_legacy_read` | `db.hardware_material_requests` count (`routes/distributors.py`), via `services/crm_legacy_shims.py` (D6) | Phase 6 |
 | ~~`roles_legacy_read`~~ | ~~`db.roles` (`auth_helper.py`; unannotated copy in `routes/projects_events.py`)~~ | **Deleted in Phase 2b** → `RolesRepository.get_role_permissions` |
 
 Phase 11's gate requires zero shims.

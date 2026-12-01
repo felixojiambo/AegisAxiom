@@ -7,14 +7,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
 from db.session import get_session
+from repositories.accounts import AccountsRepository
+from repositories.commissions import CommissionsRepository
+from repositories.deals import DealsRepository
 from repositories.users import UserRepository
+from services.api_time import api_doc
 from middleware.tenant_scoping import get_current_tenant_id, require_root_tenant
 from models import (
     Invoice, InvoiceCreate, InvoiceUpdate,
     InvoiceApproveRequest, InvoiceRejectRequest,
-    Commission, CommissionCreate, CommissionUpdate, CommissionRejectRequest,
+    CommissionCreate, CommissionUpdate, CommissionRejectRequest,
 )
-from auth_helper import get_current_user, get_invoice_filter, get_commission_filter, has_perm
+from auth_helper import get_current_user, get_invoice_filter, get_commission_scope, has_perm
 from services.response_filter import filter_response_fields
 
 router = APIRouter()
@@ -50,21 +54,22 @@ async def get_invoices(skip: int = 0, limit: int = 100, current_user=Depends(get
 
 @router.post("/invoices")
 async def create_invoice(data: InvoiceCreate, current_user=Depends(get_current_user),
-    tenant_id: str = Depends(get_current_tenant_id)):
+    tenant_id: str = Depends(get_current_tenant_id),
+    pg: AsyncSession = Depends(get_session)):
     if not has_perm(current_user, "invoices.create"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
     db = get_db()
     # Phase 1E.3c — Finance is SimpliMeta-internal only.
     require_root_tenant(tenant_id)
-    account = await db.accounts.find_one({"account_id": data.account_id}, {"_id": 0})
+    account = await AccountsRepository(pg).get_account(data.account_id)
     count = await db.invoices.count_documents({})
     invoice_id = f"inv_{uuid.uuid4().hex[:12]}"
     doc = {
         "invoice_id": invoice_id,
         "invoice_number": f"INV-{(count + 1):04d}",
         **data.model_dump(),
-        "account_name": account["name"] if account else None,
-        "assigned_sales_rep_id": account.get("assigned_sales_rep_id") if account else None,
+        "account_name": account.name if account else None,
+        "assigned_sales_rep_id": account.assigned_sales_rep_id if account else None,
         "total_amount": data.amount + data.tax_amount,
         "status": "draft",
         "paid_date": None,
@@ -201,24 +206,26 @@ async def update_invoice(invoice_id: str, data: InvoiceUpdate, current_user=Depe
 
 @router.get("/commissions")
 async def get_commissions(skip: int = 0, limit: int = 100, current_user=Depends(get_current_user),
-    tenant_id: str = Depends(get_current_tenant_id)):
-    db = get_db()
+    tenant_id: str = Depends(get_current_tenant_id),
+    pg: AsyncSession = Depends(get_session)):
     # Phase 1E.3c — Finance is SimpliMeta-internal only.
     require_root_tenant(tenant_id)
-    filt = get_commission_filter(current_user) or {}
-    docs = await db.commissions.find(filt, {"_id": 0}).sort("created_at", -1).skip(skip).limit(min(limit, 500)).to_list(min(limit, 500))
-    total = await db.commissions.count_documents(filt)
+    scope = get_commission_scope(current_user)
+    repo = CommissionsRepository(pg)
+    docs = [api_doc(c) for c in await repo.list_commissions(scope, skip=skip, limit=min(limit, 500))]
+    total = await repo.count_commissions(scope)
     return {"items": docs, "total": total, "skip": skip, "limit": limit}
 
 
 @router.get("/commissions/summary")
 async def commission_summary(current_user=Depends(get_current_user),
-    tenant_id: str = Depends(get_current_tenant_id)):
-    db = get_db()
+    tenant_id: str = Depends(get_current_tenant_id),
+    pg: AsyncSession = Depends(get_session)):
     # Phase 1E.3c — Finance is SimpliMeta-internal only.
     require_root_tenant(tenant_id)
-    filt = get_commission_filter(current_user) or {}
-    comms = await db.commissions.find(filt, {"_id": 0}).to_list(1000)
+    # Stored keys only (exclude_none), as the Mongo docs were: the sums use .get(k, 0).
+    comms = [c.model_dump(exclude_none=True) for c in await CommissionsRepository(pg).list_commissions(
+        get_commission_scope(current_user), limit=1000, newest_first=False)]
     return {
         "total_owed": sum(c.get("amount_owed", 0) for c in comms),
         "total_paid": sum(c.get("amount_paid", 0) for c in comms),
@@ -230,13 +237,15 @@ async def commission_summary(current_user=Depends(get_current_user),
 # Must precede /{commission_id} — FastAPI matches parametric routes greedily.
 @router.get("/commissions/report")
 async def commission_report(current_user=Depends(get_current_user),
-    tenant_id: str = Depends(get_current_tenant_id)):
+    tenant_id: str = Depends(get_current_tenant_id),
+    pg: AsyncSession = Depends(get_session)):
     if not has_perm(current_user, "commissions.view.all"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    db = get_db()
     # Phase 1E.3c — Finance is SimpliMeta-internal only.
     require_root_tenant(tenant_id)
-    comms = await db.commissions.find({}, {"_id": 0}).to_list(1000)
+    # Stored keys only (exclude_none), as the Mongo docs were: the report uses .get(k, default).
+    comms = [c.model_dump(exclude_none=True) for c in
+             await CommissionsRepository(pg).list_commissions(limit=1000, newest_first=False)]
     # Group by user
     by_user: dict = {}
     for c in comms:
@@ -259,103 +268,80 @@ async def create_commission(data: CommissionCreate, current_user=Depends(get_cur
     pg: AsyncSession = Depends(get_session)):
     if not has_perm(current_user, "commissions.create"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    db = get_db()
     # Phase 1E.3c — Finance is SimpliMeta-internal only.
     require_root_tenant(tenant_id)
-    deal = await db.deals.find_one({"deal_id": data.deal_id}, {"_id": 0, "name": 1})
+    deal = await DealsRepository(pg).get_deal(data.deal_id)
     user = await UserRepository(pg).get_user_by_id(data.user_id)
     comm_id = f"comm_{uuid.uuid4().hex[:12]}"
     doc = {
         "commission_id": comm_id,
         **data.model_dump(),
-        "deal_name": deal["name"] if deal else None,
+        "deal_name": deal.name if deal else None,
         "user_name": user.name if user else None,
         "amount_paid": 0.0,
         "status": "pending",
         "paid_date": None,
         "created_at": datetime.now(timezone.utc),
     }
-    await db.commissions.insert_one(doc)
-    return Commission(**doc)
+    created = await CommissionsRepository(pg).create_commission(doc)
+    return api_doc(created)
 
 
 @router.get("/commissions/{commission_id}")
 async def get_commission(commission_id: str, current_user=Depends(get_current_user),
-    tenant_id: str = Depends(get_current_tenant_id)):
-    db = get_db()
+    tenant_id: str = Depends(get_current_tenant_id),
+    pg: AsyncSession = Depends(get_session)):
     # Phase 1E.3c — Finance is SimpliMeta-internal only.
     require_root_tenant(tenant_id)
 
-    rbac_filter = get_commission_filter(current_user) or {}
-    query = {"commission_id": commission_id, **rbac_filter}
-
-    comm = await db.commissions.find_one(query, {"_id": 0})
+    comm = await CommissionsRepository(pg).get_commission(commission_id, scope=get_commission_scope(current_user))
     if not comm:
         raise HTTPException(status_code=404, detail="Commission not found")
-    return comm
+    return api_doc(comm)
 
 
 @router.put("/commissions/{commission_id}")
 async def update_commission(commission_id: str, data: CommissionUpdate, current_user=Depends(get_current_user),
-    tenant_id: str = Depends(get_current_tenant_id)):
+    tenant_id: str = Depends(get_current_tenant_id),
+    pg: AsyncSession = Depends(get_session)):
     if not has_perm(current_user, "commissions.mark_paid") and not has_perm(current_user, "commissions.edit.all"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    db = get_db()
     # Phase 1E.3c — Finance is SimpliMeta-internal only.
     require_root_tenant(tenant_id)
 
-    rbac_filter = get_commission_filter(current_user) or {}
-    query = {"commission_id": commission_id, **rbac_filter}
-
-    update_data = data.model_dump(exclude_unset=True)
-    if not update_data:
-        existing = await db.commissions.find_one(query, {"_id": 0})
-        if not existing:
-            raise HTTPException(status_code=404, detail="Commission not found")
-        return existing
-
-    updated = await db.commissions.find_one_and_update(
-        query,
-        {"$set": update_data},
-        return_document=ReturnDocument.AFTER,
-        projection={"_id": 0},
-    )
+    # D3: one scope-gated UPDATE ... RETURNING (was find_one_and_update on the RBAC filter).
+    # With no fields set it returns the scoped row unchanged, as the Mongo find_one did.
+    updated = await CommissionsRepository(pg).update_commission(
+        commission_id, data.model_dump(exclude_unset=True), scope=get_commission_scope(current_user))
     if not updated:
         raise HTTPException(status_code=404, detail="Commission not found")
-    return updated
+    return api_doc(updated)
 
 
 @router.post("/commissions/{commission_id}/approve")
 async def approve_commission(commission_id: str, current_user=Depends(get_current_user),
-    tenant_id: str = Depends(get_current_tenant_id)):
+    tenant_id: str = Depends(get_current_tenant_id),
+    pg: AsyncSession = Depends(get_session)):
     if not has_perm(current_user, "commissions.mark_paid"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    db = get_db()
     # Phase 1E.3c — Finance is SimpliMeta-internal only.
     require_root_tenant(tenant_id)
 
     # Workflow endpoint: no RBAC ownership filter. The has_perm gate above
     # controls who can approve, and approvals are explicitly cross-user.
-    query = {"commission_id": commission_id}
 
     # Atomic state transition: fold the status precondition into the update
     # filter so two concurrent approvals cannot both succeed.
-    updated = await db.commissions.find_one_and_update(
-        {**query, "status": "pending"},
-        {"$set": {
-            "status": "approved",
-            "approved_by": current_user.user_id,
-            "approved_at": datetime.now(timezone.utc).isoformat(),
-        }},
-        return_document=ReturnDocument.AFTER,
-        projection={"_id": 0},
-    )
+    repo = CommissionsRepository(pg)
+    # D3 CAS: UPDATE ... WHERE status = pending RETURNING (one statement).
+    updated = await repo.approve(commission_id, by=current_user.user_id, at=datetime.now(timezone.utc))
     if updated:
-        return updated
+        return api_doc(updated)
 
-    existing = await db.commissions.find_one(query, {"_id": 0})
+    existing = await repo.get_commission(commission_id)
     if not existing:
         raise HTTPException(status_code=404, detail="Commission not found")
+    existing = existing.model_dump()
     raise HTTPException(
         status_code=409,
         detail=f"Commission is no longer in pending state (current: {existing.get('status')})"
@@ -364,35 +350,28 @@ async def approve_commission(commission_id: str, current_user=Depends(get_curren
 
 @router.post("/commissions/{commission_id}/reject")
 async def reject_commission(commission_id: str, data: CommissionRejectRequest, current_user=Depends(get_current_user),
-    tenant_id: str = Depends(get_current_tenant_id)):
+    tenant_id: str = Depends(get_current_tenant_id),
+    pg: AsyncSession = Depends(get_session)):
     if not has_perm(current_user, "commissions.mark_paid"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    db = get_db()
     # Phase 1E.3c — Finance is SimpliMeta-internal only.
     require_root_tenant(tenant_id)
 
     # Workflow endpoint: no RBAC ownership filter. See approve_commission.
-    query = {"commission_id": commission_id}
 
     # Only pending or approved commissions can be rejected.
     # Write to rejection_reason (dedicated field) instead of clobbering notes.
-    updated = await db.commissions.find_one_and_update(
-        {**query, "status": {"$in": ["pending", "approved"]}},
-        {"$set": {
-            "status": "rejected",
-            "rejection_reason": data.reason,
-            "rejected_by": current_user.user_id,
-            "rejected_at": datetime.now(timezone.utc).isoformat(),
-        }},
-        return_document=ReturnDocument.AFTER,
-        projection={"_id": 0},
-    )
+    repo = CommissionsRepository(pg)
+    # D3 CAS: UPDATE ... WHERE status IN (pending, approved) RETURNING (one statement).
+    updated = await repo.reject(commission_id, by=current_user.user_id, at=datetime.now(timezone.utc),
+                                reason=data.reason)
     if updated:
-        return updated
+        return api_doc(updated)
 
-    existing = await db.commissions.find_one(query, {"_id": 0})
+    existing = await repo.get_commission(commission_id)
     if not existing:
         raise HTTPException(status_code=404, detail="Commission not found")
+    existing = existing.model_dump()
     raise HTTPException(
         status_code=409,
         detail=f"Commission cannot be rejected in its current state ({existing.get('status')})"
@@ -401,36 +380,29 @@ async def reject_commission(commission_id: str, data: CommissionRejectRequest, c
 
 @router.post("/commissions/{commission_id}/pay")
 async def pay_commission(commission_id: str, current_user=Depends(get_current_user),
-    tenant_id: str = Depends(get_current_tenant_id)):
+    tenant_id: str = Depends(get_current_tenant_id),
+    pg: AsyncSession = Depends(get_session)):
     if not has_perm(current_user, "commissions.mark_paid"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    db = get_db()
     # Phase 1E.3c — Finance is SimpliMeta-internal only.
     require_root_tenant(tenant_id)
 
     # Workflow endpoint: no RBAC ownership filter. See approve_commission.
-    query = {"commission_id": commission_id}
 
     # Require explicit approval before payment. Enforces the audit trail:
     # every paid commission has both approved_by/approved_at AND
     # paid_by/paid_date. Pending commissions must go through /approve first.
-    updated = await db.commissions.find_one_and_update(
-        {**query, "status": "approved"},
-        [{"$set": {
-            "status": "paid",
-            "amount_paid": "$amount_owed",
-            "paid_date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-            "paid_by": current_user.user_id,
-        }}],
-        return_document=ReturnDocument.AFTER,
-        projection={"_id": 0},
-    )
+    repo = CommissionsRepository(pg)
+    # D3 CAS: UPDATE ... WHERE status = approved RETURNING; amount_paid = amount_owed server-side.
+    updated = await repo.pay(commission_id, by=current_user.user_id,
+                             paid_date=datetime.now(timezone.utc).strftime("%Y-%m-%d"))
     if updated:
-        return updated
+        return api_doc(updated)
 
-    existing = await db.commissions.find_one(query, {"_id": 0})
+    existing = await repo.get_commission(commission_id)
     if not existing:
         raise HTTPException(status_code=404, detail="Commission not found")
+    existing = existing.model_dump()
     raise HTTPException(
         status_code=409,
         detail=(

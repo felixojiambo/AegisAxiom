@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
 from db.session import get_session
+from repositories.accounts import AccountsRepository
 from repositories.users import UserRepository
 from models import FieldJob, FieldJobCreate, FieldJobUpdate
 from auth_helper import get_current_user, get_job_filter, has_perm
@@ -32,7 +33,7 @@ async def create_job(data: FieldJobCreate, current_user=Depends(get_current_user
     if not has_perm(current_user, "field_jobs.create"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
     db = get_db()
-    account = await db.accounts.find_one({"account_id": data.account_id}, {"_id": 0, "name": 1, "assigned_sales_rep_id": 1})
+    account = await AccountsRepository(pg).get_account(data.account_id)
     tech_name = None
     if data.assigned_tech_id:
         tech = await UserRepository(pg).get_user_by_id(data.assigned_tech_id)
@@ -42,9 +43,9 @@ async def create_job(data: FieldJobCreate, current_user=Depends(get_current_user
     doc = {
         "job_id": job_id,
         **data.model_dump(),
-        "account_name": account["name"] if account else None,
+        "account_name": account.name if account else None,
         "assigned_tech_name": tech_name,
-        "assigned_sales_rep_id": account.get("assigned_sales_rep_id") if account else None,
+        "assigned_sales_rep_id": account.assigned_sales_rep_id if account else None,
         "total_cost": data.labor_cost + data.material_cost,
         "status": "scheduled",
         "created_at": datetime.now(timezone.utc),

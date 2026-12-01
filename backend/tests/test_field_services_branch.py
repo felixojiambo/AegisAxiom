@@ -511,28 +511,28 @@ class TestExistingEndpointRegression:
         assert "skip" in data
         assert "limit" in data
 
-    def test_commissions_plans_accessible(self):
-        """GET /api/commission-management/plans is accessible and returns a list."""
+    @pytest.mark.asyncio
+    async def test_commissions_plans_accessible(self, pg_session, pg_app_client):
+        """GET /api/commission-management/plans is accessible and returns a list.
+
+        Phase 3a step 5 (D49, as D42): commissions live in Postgres; the plan row
+        is seeded into the test's pg_session, reached through get_session."""
         from routes.commissions import router as comm_router
-        from auth_helper import get_current_user
+        from repositories.commissions import CommissionsRepository
 
-        app = FastAPI()
-        # Admin user has * perm — commissions routes use has_perm checks
-        app.dependency_overrides[get_current_user] = lambda: ADMIN_USER
-        # Mount under the real prefix used by server.py
-        app.include_router(comm_router, prefix="/api")
+        await CommissionsRepository(pg_session).create_commission({
+            "commission_id": "cp_1", "deal_id": "d_1", "tiers": [{"tier": 1}],
+            "created_at": datetime.now(timezone.utc)})
 
-        # The plans endpoint uses db.commissions.find(...).sort(...).to_list(...)
-        comm_cursor = self._make_find_cursor([{"commission_id": "cp_1", "contract_id": "con_1"}])
-        _MOCK_DB.commissions.find = MagicMock(return_value=comm_cursor)
-
-        client = TestClient(app)
+        # Admin user has * perm — commissions routes use has_perm checks.
         # /plans is mounted at /api/plans in this app (server.py adds /commission-management prefix)
-        response = client.get("/api/plans")
+        client = await pg_app_client([(comm_router, "/api")], user=ADMIN_USER)
+        response = await client.get("/api/plans")
         assert response.status_code == 200
         data = response.json()
         # The plans endpoint returns {"items": [...]}
         assert "items" in data
+        assert [p["commission_id"] for p in data["items"]] == ["cp_1"]
 
 
 # ===========================================================================
@@ -557,61 +557,85 @@ class TestContractRBACFix:
         app.include_router(contracts_router, prefix="/api")
         return app
 
-    def test_admin_sees_all_closed_won_deals(self):
+    # Phase 3a step 5 (D49, as D42): deals and accounts live in Postgres, seeded
+    # into the test's pg_session and reached through the get_session override
+    # (conftest.pg_app_client). Contracts stay on _MOCK_DB (Phase 4a), patched
+    # onto the route module so no other file's reset of database._db reaches it.
+    @pytest.fixture(autouse=True)
+    def _contracts_on_mock_db(self, monkeypatch):
+        import routes.contracts as contracts_routes
+
+        monkeypatch.setattr(contracts_routes, "get_db", _get_db_override)
+
+    @staticmethod
+    async def _seed_closed_won(pg_session, deals):
+        from repositories.accounts import AccountsRepository
+        from repositories.deals import DealsRepository
+
+        now = datetime.now(timezone.utc)
+        for acc in sorted({d["account_id"] for d in deals if d.get("account_id")}):
+            await AccountsRepository(pg_session).create_account(
+                {"account_id": acc, "name": "Acme", "created_at": now})
+        for d in deals:
+            await DealsRepository(pg_session).create_deal({
+                "name": f"Deal {d['deal_id']}", "deal_owner_id": "usr_owner", "created_at": now, **d})
+
+    @pytest.mark.asyncio
+    async def test_admin_sees_all_closed_won_deals(self, pg_session, pg_app_client):
         """Admin with contracts.view.all gets all deals regardless of contract ownership."""
-        deals = [
+        from routes.contracts import router as contracts_router
+
+        await self._seed_closed_won(pg_session, [
             {"deal_id": "d1", "stage": "Closed Won", "account_id": "acc_1"},
             {"deal_id": "d2", "stage": "Closed Won", "account_id": "acc_2"},
-        ]
-        _MOCK_DB.deals.find = MagicMock(return_value=self._make_find_cursor(deals))
+        ])
         # No contracts attached → unattached_only=True returns both
         _MOCK_DB.contracts.find = MagicMock(return_value=self._make_find_cursor([]))
-        _MOCK_DB.accounts.find_one = AsyncMock(return_value={"name": "Acme"})
 
-        app = self._build_contracts_app(ADMIN_USER)
-        client = TestClient(app)
-        response = client.get("/api/contracts/closed-won-deals")
+        client = await pg_app_client([(contracts_router, "/api")], user=ADMIN_USER)
+        response = await client.get("/api/contracts/closed-won-deals")
         assert response.status_code == 200
         data = response.json()
         assert "items" in data
         assert len(data["items"]) == 2
 
-    def test_sales_rep_only_sees_own_contracts_deals(self):
+    @pytest.mark.asyncio
+    async def test_sales_rep_only_sees_own_contracts_deals(self, pg_session, pg_app_client):
         """Sales rep (contracts.view.own) only accesses deals via their contracts."""
+        from routes.contracts import router as contracts_router
+
         sales_rep = FakeUser(
             user_id="usr_rep",
             role="sales_rep",
             permissions=["contracts.view.own"],
         )
-        deals = [
-            {"deal_id": "d1", "stage": "Closed Won"},
-            {"deal_id": "d2", "stage": "Closed Won"},
-        ]
+        # Deals without an account store NULL (D41).
+        await self._seed_closed_won(pg_session, [
+            {"deal_id": "d1", "stage": "Closed Won", "account_id": None},
+            {"deal_id": "d2", "stage": "Closed Won", "account_id": None},
+        ])
         # Contracts scoped to sales rep (unattached check)
         rep_contracts = [{"deal_ids": ["d1"]}]  # d1 is already attached
-        _MOCK_DB.deals.find = MagicMock(return_value=self._make_find_cursor(deals))
         _MOCK_DB.contracts.find = MagicMock(return_value=self._make_find_cursor(rep_contracts))
-        _MOCK_DB.accounts.find_one = AsyncMock(return_value={"name": "Acme"})
 
-        app = self._build_contracts_app(sales_rep)
-        client = TestClient(app)
-        response = client.get("/api/contracts/closed-won-deals")
+        client = await pg_app_client([(contracts_router, "/api")], user=sales_rep)
+        response = await client.get("/api/contracts/closed-won-deals")
         assert response.status_code == 200
         data = response.json()
         # d1 is already attached to a contract the rep can see → filtered out
         deal_ids = [d.get("deal_id") for d in data["items"]]
         assert "d1" not in deal_ids
 
-    def test_no_perm_user_sees_nothing(self):
+    @pytest.mark.asyncio
+    async def test_no_perm_user_sees_nothing(self, pg_session, pg_app_client):
         """User with no contract perms sees an empty list (filter hides everything)."""
-        deals = [{"deal_id": "d1", "stage": "Closed Won"}]
-        _MOCK_DB.deals.find = MagicMock(return_value=self._make_find_cursor(deals))
-        _MOCK_DB.contracts.find = MagicMock(return_value=self._make_find_cursor([]))
-        _MOCK_DB.accounts.find_one = AsyncMock(return_value=None)
+        from routes.contracts import router as contracts_router
 
-        app = self._build_contracts_app(NO_PERM_USER)
-        client = TestClient(app)
-        response = client.get("/api/contracts/closed-won-deals")
+        await self._seed_closed_won(pg_session, [{"deal_id": "d1", "stage": "Closed Won", "account_id": None}])
+        _MOCK_DB.contracts.find = MagicMock(return_value=self._make_find_cursor([]))
+
+        client = await pg_app_client([(contracts_router, "/api")], user=NO_PERM_USER)
+        response = await client.get("/api/contracts/closed-won-deals")
         assert response.status_code == 200
         # No perm → impossible filter → contracts query returns nothing → all deals are "unattached"
         # But business logic still returns the deals list filtered by RBAC on contracts
@@ -697,129 +721,107 @@ class TestPublicTokenExpiry:
 # ===========================================================================
 
 class TestContactsRBAC:
-    """Test area 8 — can_edit_contact() checks account ownership for edit.own."""
+    """Test area 8 — can_edit_contact() checks account ownership for edit.own.
 
-    def test_edit_all_perm_always_allowed(self):
+    Phase 3a step 5 (D49, as D42): accounts and contacts live in Postgres. The
+    helper tests pass the test's real ``pg_session``; the route tests go over
+    HTTP with ``get_session`` overridden to it (``conftest.pg_app_client``)."""
+
+    @staticmethod
+    async def _seed_account(pg_session, account_id, **kw):
+        from repositories.accounts import AccountsRepository
+
+        await AccountsRepository(pg_session).create_account({
+            "account_id": account_id, "name": f"Account {account_id}",
+            "created_at": datetime.now(timezone.utc), **kw})
+
+    @pytest.mark.asyncio
+    async def test_edit_all_perm_always_allowed(self, pg_session):
         """contacts.edit.all user can always edit."""
         from routes.contacts import can_edit_contact
 
-        async def _run():
-            user = FakeUser(permissions=["contacts.edit.all"])
-            contact = {"contact_id": "con_1", "account_id": "acc_1"}
-            return await can_edit_contact(user, contact)
+        user = FakeUser(permissions=["contacts.edit.all"])
+        contact = {"contact_id": "con_1", "account_id": "acc_1"}
+        assert await can_edit_contact(user, contact, pg_session) is True
 
-        assert asyncio.run(_run()) is True
-
-    def test_edit_own_allowed_when_user_is_sales_rep(self):
+    @pytest.mark.asyncio
+    async def test_edit_own_allowed_when_user_is_sales_rep(self, pg_session):
         """contacts.edit.own allowed when user is assigned_sales_rep_id on account."""
         from routes.contacts import can_edit_contact
 
-        async def _run():
-            user = FakeUser(user_id="usr_rep", permissions=["contacts.edit.own"])
-            contact = {"contact_id": "con_1", "account_id": "acc_1"}
-            _MOCK_DB.accounts.find_one = AsyncMock(
-                return_value={"assigned_sales_rep_id": "usr_rep", "assigned_agent_id": None}
-            )
-            return await can_edit_contact(user, contact)
+        await self._seed_account(pg_session, "acc_1", assigned_sales_rep_id="usr_rep")
+        user = FakeUser(user_id="usr_rep", permissions=["contacts.edit.own"])
+        contact = {"contact_id": "con_1", "account_id": "acc_1"}
+        assert await can_edit_contact(user, contact, pg_session) is True
 
-        assert asyncio.run(_run()) is True
-
-    def test_edit_own_allowed_when_user_is_agent(self):
+    @pytest.mark.asyncio
+    async def test_edit_own_allowed_when_user_is_agent(self, pg_session):
         """contacts.edit.own allowed when user is assigned_agent_id on account."""
         from routes.contacts import can_edit_contact
 
-        async def _run():
-            user = FakeUser(user_id="usr_agent", permissions=["contacts.edit.own"])
-            contact = {"contact_id": "con_1", "account_id": "acc_1"}
-            _MOCK_DB.accounts.find_one = AsyncMock(
-                return_value={"assigned_sales_rep_id": None, "assigned_agent_id": "usr_agent"}
-            )
-            return await can_edit_contact(user, contact)
+        await self._seed_account(pg_session, "acc_1", assigned_agent_id="usr_agent")
+        user = FakeUser(user_id="usr_agent", permissions=["contacts.edit.own"])
+        contact = {"contact_id": "con_1", "account_id": "acc_1"}
+        assert await can_edit_contact(user, contact, pg_session) is True
 
-        assert asyncio.run(_run()) is True
-
-    def test_edit_own_denied_when_not_assigned(self):
+    @pytest.mark.asyncio
+    async def test_edit_own_denied_when_not_assigned(self, pg_session):
         """contacts.edit.own denied when user is not assigned to the account."""
         from routes.contacts import can_edit_contact
 
-        async def _run():
-            user = FakeUser(user_id="usr_other", permissions=["contacts.edit.own"])
-            contact = {"contact_id": "con_1", "account_id": "acc_1"}
-            _MOCK_DB.accounts.find_one = AsyncMock(
-                return_value={"assigned_sales_rep_id": "usr_someone_else", "assigned_agent_id": None}
-            )
-            return await can_edit_contact(user, contact)
+        await self._seed_account(pg_session, "acc_1", assigned_sales_rep_id="usr_someone_else")
+        user = FakeUser(user_id="usr_other", permissions=["contacts.edit.own"])
+        contact = {"contact_id": "con_1", "account_id": "acc_1"}
+        assert await can_edit_contact(user, contact, pg_session) is False
 
-        assert asyncio.run(_run()) is False
-
-    def test_edit_own_denied_when_account_not_found(self):
+    @pytest.mark.asyncio
+    async def test_edit_own_denied_when_account_not_found(self, pg_session):
         """contacts.edit.own denied when the parent account does not exist."""
         from routes.contacts import can_edit_contact
 
-        async def _run():
-            user = FakeUser(user_id="usr_rep", permissions=["contacts.edit.own"])
-            contact = {"contact_id": "con_1", "account_id": "acc_ghost"}
-            _MOCK_DB.accounts.find_one = AsyncMock(return_value=None)
-            return await can_edit_contact(user, contact)
+        user = FakeUser(user_id="usr_rep", permissions=["contacts.edit.own"])
+        contact = {"contact_id": "con_1", "account_id": "acc_ghost"}
+        assert await can_edit_contact(user, contact, pg_session) is False
 
-        assert asyncio.run(_run()) is False
-
-    def test_no_perm_denied(self):
+    @pytest.mark.asyncio
+    async def test_no_perm_denied(self, pg_session):
         """User with no contacts permissions is denied."""
         from routes.contacts import can_edit_contact
 
-        async def _run():
-            user = FakeUser(user_id="usr_no", permissions=[])
-            contact = {"contact_id": "con_1", "account_id": "acc_1"}
-            # No DB call should be needed — returns False early
-            return await can_edit_contact(user, contact)
+        user = FakeUser(user_id="usr_no", permissions=[])
+        contact = {"contact_id": "con_1", "account_id": "acc_1"}
+        # No DB read is needed — returns False early
+        assert await can_edit_contact(user, contact, pg_session) is False
 
-        assert asyncio.run(_run()) is False
+    async def _seed_foreign_contact(self, pg_session):
+        from repositories.contacts import ContactsRepository
 
-    def test_put_contact_403_when_not_owner(self):
+        # Contact belongs to acc_1; the account is assigned to someone else.
+        await self._seed_account(pg_session, "acc_1", assigned_sales_rep_id="usr_someone_else")
+        await ContactsRepository(pg_session).create_contact({
+            "contact_id": "con_1", "account_id": "acc_1", "first_name": "Jane", "last_name": "Doe",
+            "created_at": datetime.now(timezone.utc)})
+
+    @pytest.mark.asyncio
+    async def test_put_contact_403_when_not_owner(self, pg_session, pg_app_client):
         """PUT /api/contacts/{id} returns 403 when user does not own the account."""
         from routes.contacts import router as contacts_router
-        from auth_helper import get_current_user
 
+        await self._seed_foreign_contact(pg_session)
         user = FakeUser(user_id="usr_other", permissions=["contacts.edit.own"])
-
-        app = FastAPI()
-        app.dependency_overrides[get_current_user] = lambda: user
-        app.include_router(contacts_router, prefix="/api")
-
-        # Contact belongs to acc_1
-        _MOCK_DB.contacts.find_one = AsyncMock(
-            return_value={"contact_id": "con_1", "account_id": "acc_1", "first_name": "Jane"}
-        )
-        # Account is assigned to someone else
-        _MOCK_DB.accounts.find_one = AsyncMock(
-            return_value={"assigned_sales_rep_id": "usr_someone_else", "assigned_agent_id": None}
-        )
-
-        client = TestClient(app, raise_server_exceptions=False)
-        response = client.put("/api/contacts/con_1", json={"first_name": "Hacked"})
+        client = await pg_app_client([(contacts_router, "/api")], user=user)
+        response = await client.put("/api/contacts/con_1", json={"first_name": "Hacked"})
         assert response.status_code == 403
 
-    def test_delete_contact_403_when_not_owner(self):
+    @pytest.mark.asyncio
+    async def test_delete_contact_403_when_not_owner(self, pg_session, pg_app_client):
         """DELETE /api/contacts/{id} returns 403 when user does not own the account."""
         from routes.contacts import router as contacts_router
-        from auth_helper import get_current_user
 
+        await self._seed_foreign_contact(pg_session)
         user = FakeUser(user_id="usr_other", permissions=["contacts.edit.own"])
-
-        app = FastAPI()
-        app.dependency_overrides[get_current_user] = lambda: user
-        app.include_router(contacts_router, prefix="/api")
-
-        _MOCK_DB.contacts.find_one = AsyncMock(
-            return_value={"contact_id": "con_1", "account_id": "acc_1"}
-        )
-        _MOCK_DB.accounts.find_one = AsyncMock(
-            return_value={"assigned_sales_rep_id": "usr_someone_else", "assigned_agent_id": None}
-        )
-
-        client = TestClient(app, raise_server_exceptions=False)
-        response = client.delete("/api/contacts/con_1")
+        client = await pg_app_client([(contacts_router, "/api")], user=user)
+        response = await client.delete("/api/contacts/con_1")
         assert response.status_code == 403
 
 

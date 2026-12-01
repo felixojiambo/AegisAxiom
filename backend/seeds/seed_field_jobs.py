@@ -41,7 +41,8 @@ async def seed():
         _ur = UserRepository(_pg)
         contractors = [u.model_dump() for u in await _ur.list_users(is_test_data=True, role="contractor", limit=50)]
         pms = [u.model_dump() for u in await _ur.list_users(is_test_data=True, role_in=["director", "sales_rep"], limit=50)]
-    accounts = await db.accounts.find({"is_test_data": True}, {"_id": 0}).to_list(50)
+        from repositories.accounts import AccountsRepository
+        accounts = [a.model_dump() for a in await AccountsRepository(_pg).list_test_accounts(limit=50)]
     contracts = await db.contracts.find({"is_test_data": True, "service_category": "field_services"}, {"_id": 0}).to_list(50)
     job_types = await db.job_types.find({}, {"_id": 0}).to_list(50)
 

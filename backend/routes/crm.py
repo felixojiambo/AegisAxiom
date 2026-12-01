@@ -10,10 +10,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
 from db.session import get_session
+from repositories.accounts import AccountsRepository
+from repositories.commissions import CommissionsRepository
+from repositories.deals import DealsRepository
 from repositories.users import UserRepository
-from models import Account, AccountCreate, AccountUpdate, Deal, DealCreate, DealUpdate, PARTNERSHIP_STATUSES
-from auth_helper import get_current_user, get_account_filter, get_deal_filter, has_perm, verify_ownership
+from models import AccountCreate, AccountUpdate, DealCreate, DealUpdate, PARTNERSHIP_STATUSES
+from auth_helper import get_current_user, get_account_scope, get_deal_scope, has_perm, verify_ownership
+from services.api_time import api_doc
 from services.audit_service import log_action
+from services.crm_legacy_shims import (
+    contracts_legacy_write_delete_for_account,
+    field_jobs_legacy_write_delete_for_account,
+    invoices_legacy_write_delete_for_account,
+    invoices_legacy_write_delete_for_deal,
+)
 from services.event_bus import emit_event
 from services.field_registry import register_fields, register_module_events, register_module_config
 from services.response_filter import filter_response_fields
@@ -76,43 +86,23 @@ register_fields("deals", "deal", [
     {"name": "is_test_data", "type": "boolean", "label": "Is Test Data", "description": "Flag indicating test/demo data"},
 ])
 
-# ---- ACCOUNTS ----
+# ---- ACCOUNTS (Phase 3a: Postgres via AccountsRepository) ----
 
 @router.get("/accounts")
 async def get_accounts(
-    skip: int = 0, 
-    limit: int = 5000, 
+    skip: int = 0,
+    limit: int = 5000,
     source: str = None,  # Filter by source: "local" or "zoho"
     test_only: Optional[bool] = None,
     current_user=Depends(get_current_user),
     pg: AsyncSession = Depends(get_session)
 ):
-    db = get_db()
-    base_filter = await get_account_filter(current_user)
-
-    # Add source filter if specified (admin-only feature for test accounts)
-    if source:
-        if base_filter:
-            base_filter = {"$and": [base_filter, {"source": source}]}
-        else:
-            base_filter = {"source": source}
-
-    # Test data filter: None=all, True=test only, False=real only
-    if test_only is True:
-        test_filter = {"is_test_data": True}
-    elif test_only is False:
-        test_filter = {"is_test_data": {"$ne": True}}
-    else:
-        test_filter = None
-    if test_filter:
-        if base_filter:
-            base_filter = {"$and": [base_filter, test_filter]}
-        else:
-            base_filter = test_filter
-    
+    scope = await get_account_scope(current_user)
     capped = min(limit, 5000)
-    docs = await db.accounts.find(base_filter, {"_id": 0}).sort("name", 1).skip(skip).limit(capped).to_list(capped)
-    total = await db.accounts.count_documents(base_filter)
+    # Test data filter: None=all, True=test only, False=real only
+    accounts, total = await AccountsRepository(pg).list_accounts(
+        scope, source=source or None, test_only=test_only, skip=skip, limit=capped)
+    docs = [api_doc(a) for a in accounts]
 
     # Enrich accounts with sales rep / agent names if missing
     rep_ids = set()
@@ -134,11 +124,11 @@ async def get_accounts(
 
 
 @router.post("/accounts")
-async def create_account(data: AccountCreate, current_user=Depends(get_current_user)):
+async def create_account(data: AccountCreate, current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     if not has_perm(current_user, "accounts.create"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
     _validate_partnership_fields(data.partnership_status, data.commission_rate)
-    db = get_db()
     account_id = f"acc_{uuid.uuid4().hex[:12]}"
     doc = {
         "account_id": account_id,
@@ -153,23 +143,19 @@ async def create_account(data: AccountCreate, current_user=Depends(get_current_u
     if not doc.get("assigned_sales_rep_id") and current_user.role == "sales_rep":
         doc["assigned_sales_rep_id"] = current_user.user_id
         doc["assigned_sales_rep_name"] = current_user.name
-    await db.accounts.insert_one(doc)
-    doc.pop("_id", None)
-    await emit_event("accounts", "created", record=doc, user_id=current_user.user_id, user_email=current_user.email)
-    return Account(**doc)
+    account = await AccountsRepository(pg).create_account(doc)
+    await emit_event("accounts", "created", record=account.model_dump(), user_id=current_user.user_id, user_email=current_user.email)
+    # D33: the stored-model response now carries every Account key (declared at step 6).
+    return api_doc(account)
 
 
 @router.get("/accounts/{account_id}")
 async def get_account(account_id: str, current_user=Depends(get_current_user),
     pg: AsyncSession = Depends(get_session)):
-    db = get_db()
-    rbac = await get_account_filter(current_user)
-    q = {"account_id": account_id}
-    if rbac:
-        q = {"$and": [q, rbac]}
-    doc = await db.accounts.find_one(q, {"_id": 0})
-    if not doc:
+    account = await AccountsRepository(pg).get_account(account_id, scope=await get_account_scope(current_user))
+    if not account:
         raise HTTPException(status_code=404, detail="Account not found")
+    doc = api_doc(account)
 
     # Enrich with sales rep / agent name if missing
     if doc.get("assigned_sales_rep_id") and not doc.get("assigned_sales_rep_name"):
@@ -185,65 +171,66 @@ async def get_account(account_id: str, current_user=Depends(get_current_user),
 
 
 @router.put("/accounts/{account_id}")
-async def update_account(account_id: str, data: AccountUpdate, current_user=Depends(get_current_user)):
+async def update_account(account_id: str, data: AccountUpdate, current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     # SECURITY FIX C-9: Verify ownership when using edit.own permission
-    db = get_db()
-    
+    repo = AccountsRepository(pg)
+
     # Check if user has edit.all permission (can edit anything)
     has_edit_all = has_perm(current_user, "accounts.edit.all")
     has_edit_own = has_perm(current_user, "accounts.edit.own")
-    
+
     if not has_edit_all and not has_edit_own:
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    
+
+    old = await repo.get_account(account_id)
     # If only has edit.own, verify actual ownership
     if has_edit_own and not has_edit_all:
-        account = await db.accounts.find_one({"account_id": account_id}, {"_id": 0})
-        if not verify_ownership(account, current_user, "account"):
+        if not verify_ownership(old.model_dump() if old else None, current_user, "account"):
             raise HTTPException(status_code=403, detail="You can only edit accounts assigned to you")
 
     # Director-tracked signed-partnership fields — same rules as create_account.
     _validate_partnership_fields(data.partnership_status, data.commission_rate)
 
     update_data = {k: v for k, v in data.model_dump().items() if v is not None}
-    old_account = await db.accounts.find_one({"account_id": account_id}, {"_id": 0})
-    await db.accounts.update_one({"account_id": account_id}, {"$set": update_data})
-    updated_account = await db.accounts.find_one({"account_id": account_id}, {"_id": 0})
-    await emit_event("accounts", "updated", record=updated_account, old_record=old_account, user_id=current_user.user_id, user_email=current_user.email)
-    return updated_account
+    updated = await repo.update_account(account_id, update_data) if update_data else old
+    await emit_event("accounts", "updated", record=updated.model_dump() if updated else None,
+                     old_record=old.model_dump() if old else None,
+                     user_id=current_user.user_id, user_email=current_user.email)
+    # Mongo returned find_one() of a missing id as null; kept.
+    return api_doc(updated) if updated else None
 
 
 @router.delete("/accounts/{account_id}")
-async def delete_account(account_id: str, current_user=Depends(get_current_user)):
+async def delete_account(account_id: str, current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     if not has_perm(current_user, "accounts.delete"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    db = get_db()
-    # Cascade: clean up all related data
-    deal_ids = [d["deal_id"] for d in await db.deals.find({"account_id": account_id}, {"deal_id": 1, "_id": 0}).to_list(1000)]
+    # Cascade (D14): Postgres first, as ONE transaction (commissions -> deals via
+    # FK -> account), committed; then the Mongo cascades through the named write
+    # shims, failures logged.
+    deal_ids = await DealsRepository(pg).list_deal_ids_for_account(account_id)
     if deal_ids:
-        await db.commissions.delete_many({"deal_id": {"$in": deal_ids}})
-    await db.deals.delete_many({"account_id": account_id})
-    await db.invoices.delete_many({"account_id": account_id})
-    await db.contracts.delete_many({"account_id": account_id})
-    await db.field_jobs.delete_many({"account_id": account_id})
-    await db.accounts.delete_one({"account_id": account_id})
+        await CommissionsRepository(pg).delete_for_deals(deal_ids)
+    await AccountsRepository(pg).delete_account(account_id)   # deals cascade (FK, D26)
+    await pg.commit()
+    await invoices_legacy_write_delete_for_account(account_id)
+    await contracts_legacy_write_delete_for_account(account_id)
+    await field_jobs_legacy_write_delete_for_account(account_id)
     await log_action("account_delete", current_user.user_id, current_user.email, "account", account_id)
     await emit_event("accounts", "deleted", record={"account_id": account_id}, user_id=current_user.user_id, user_email=current_user.email)
     return {"message": "Account and related data deleted"}
 
 
-# ---- DEALS ----
+# ---- DEALS (Phase 3a: Postgres via DealsRepository) ----
 
 @router.get("/deals")
-async def get_deals(skip: int = 0, limit: int = 5000, stage: str = None, current_user=Depends(get_current_user)):
-    db = get_db()
-    filt = await get_deal_filter(current_user)
-    if stage:
-        filt = {**filt, "stage": stage} if filt else {"stage": stage}
+async def get_deals(skip: int = 0, limit: int = 5000, stage: str = None, current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     capped = min(limit, 5000)
-    docs = await db.deals.find(filt, {"_id": 0}).sort("created_at", -1).skip(skip).limit(capped).to_list(capped)
-    total = await db.deals.count_documents(filt)
-    docs = filter_response_fields(docs, current_user, "deals")
+    deals, total = await DealsRepository(pg).list_deals(
+        await get_deal_scope(current_user), stage=stage or None, skip=skip, limit=capped)
+    docs = filter_response_fields([api_doc(d) for d in deals], current_user, "deals")
     return {"items": docs, "total": total, "skip": skip, "limit": limit}
 
 
@@ -252,8 +239,7 @@ async def create_deal(data: DealCreate, current_user=Depends(get_current_user),
     pg: AsyncSession = Depends(get_session)):
     if not has_perm(current_user, "deals.create"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    db = get_db()
-    account = await db.accounts.find_one({"account_id": data.account_id}, {"_id": 0, "name": 1})
+    account = await AccountsRepository(pg).get_account(data.account_id)
     rep_name = None
     if data.assigned_sales_rep_id:
         rep = await UserRepository(pg).get_user_by_id(data.assigned_sales_rep_id)
@@ -263,7 +249,7 @@ async def create_deal(data: DealCreate, current_user=Depends(get_current_user),
     doc = {
         "deal_id": deal_id,
         **data.model_dump(),
-        "account_name": account["name"] if account else None,
+        "account_name": account.name if account else None,
         "deal_owner_id": current_user.user_id,
         "deal_owner_name": current_user.name,
         "assigned_sales_rep_name": rep_name,
@@ -271,43 +257,40 @@ async def create_deal(data: DealCreate, current_user=Depends(get_current_user),
         "source": "local",  # Mark as locally created (not from Zoho)
         "created_at": datetime.now(timezone.utc),
     }
-    await db.deals.insert_one(doc)
-    doc.pop("_id", None)
-    await emit_event("deals", "created", record=doc, user_id=current_user.user_id, user_email=current_user.email)
-    return Deal(**doc)
+    deal = await DealsRepository(pg).create_deal(doc)
+    await emit_event("deals", "created", record=deal.model_dump(), user_id=current_user.user_id, user_email=current_user.email)
+    # D33: the stored-model response now carries every Deal key (declared at step 6).
+    return api_doc(deal)
 
 
 @router.get("/deals/{deal_id}")
-async def get_deal(deal_id: str, current_user=Depends(get_current_user)):
-    db = get_db()
-    rbac = await get_deal_filter(current_user)
-    q = {"deal_id": deal_id}
-    if rbac:
-        q = {"$and": [q, rbac]}
-    doc = await db.deals.find_one(q, {"_id": 0})
-    if not doc:
+async def get_deal(deal_id: str, current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
+    deal = await DealsRepository(pg).get_deal(deal_id, scope=await get_deal_scope(current_user))
+    if not deal:
         raise HTTPException(status_code=404, detail="Deal not found")
-    return doc
+    return api_doc(deal)
 
 
 @router.put("/deals/{deal_id}")
-async def update_deal(deal_id: str, data: DealUpdate, current_user=Depends(get_current_user)):
+async def update_deal(deal_id: str, data: DealUpdate, current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     # SECURITY FIX C-9: Verify ownership when using edit.own permission
-    db = get_db()
-    
+    repo = DealsRepository(pg)
+
     # Check if user has edit.all permission (can edit anything)
     has_edit_all = has_perm(current_user, "deals.edit.all")
     has_edit_own = has_perm(current_user, "deals.edit.own")
-    
+
     if not has_edit_all and not has_edit_own:
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    
+
     # If only has edit.own, verify actual ownership
     if has_edit_own and not has_edit_all:
-        deal = await db.deals.find_one({"deal_id": deal_id}, {"_id": 0})
-        if not verify_ownership(deal, current_user, "deal"):
+        existing = await repo.get_deal(deal_id)
+        if not verify_ownership(existing.model_dump() if existing else None, current_user, "deal"):
             raise HTTPException(status_code=403, detail="You can only edit deals assigned to you")
-    
+
     update_data = {k: v for k, v in data.model_dump().items() if v is not None}
 
     # Field-level permission checks for deal lifecycle actions
@@ -322,11 +305,10 @@ async def update_deal(deal_id: str, data: DealUpdate, current_user=Depends(get_c
         if not has_perm(current_user, "deals.assign") and not has_perm(current_user, "deals.edit.all"):
             raise HTTPException(status_code=403, detail="Insufficient permissions to assign deals")
 
-    await db.deals.update_one({"deal_id": deal_id}, {"$set": update_data})
+    deal = await repo.update_deal(deal_id, update_data) if update_data else await repo.get_deal(deal_id)
 
     # Write-back to Zoho if this deal is linked
-    deal = await db.deals.find_one({"deal_id": deal_id}, {"_id": 0})
-    if deal and deal.get("zoho_deal_id"):
+    if deal and deal.zoho_deal_id:
         try:
             from services.zoho_service import ZohoService
             zoho = ZohoService()
@@ -337,23 +319,26 @@ async def update_deal(deal_id: str, data: DealUpdate, current_user=Depends(get_c
                 if f in update_data:
                     zoho_updates[f] = update_data[f]
             if zoho_updates:
-                await zoho.update_deal_in_zoho(db, deal["zoho_deal_id"], zoho_updates)
+                # ZohoService still takes the Mongo handle for its own (unmigrated) Zoho state.
+                await zoho.update_deal_in_zoho(get_db(), deal.zoho_deal_id, zoho_updates)
         except Exception as e:
             logger.warning(f"Zoho write-back failed for deal {deal_id}: {e}")
 
-    await emit_event("deals", "updated", record=deal, user_id=current_user.user_id, user_email=current_user.email)
-    return deal
+    await emit_event("deals", "updated", record=deal.model_dump() if deal else None, user_id=current_user.user_id, user_email=current_user.email)
+    return api_doc(deal) if deal else None
 
 
 @router.delete("/deals/{deal_id}")
-async def delete_deal(deal_id: str, current_user=Depends(get_current_user)):
+async def delete_deal(deal_id: str, current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     if not has_perm(current_user, "deals.delete"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    db = get_db()
-    # Cascade: clean up related commissions and invoices
-    await db.commissions.delete_many({"deal_id": deal_id})
-    await db.invoices.delete_many({"deal_id": deal_id})
-    await db.deals.delete_one({"deal_id": deal_id})
+    # Cascade (D14): commissions + deal in Postgres, committed; then the invoices
+    # Mongo cascade through its write shim.
+    await CommissionsRepository(pg).delete_for_deals([deal_id])
+    await DealsRepository(pg).delete_deal(deal_id)
+    await pg.commit()
+    await invoices_legacy_write_delete_for_deal(deal_id)
     await log_action("deal_delete", current_user.user_id, current_user.email, "deal", deal_id)
     await emit_event("deals", "deleted", record={"deal_id": deal_id}, user_id=current_user.user_id, user_email=current_user.email)
     return {"message": "Deal and related data deleted"}

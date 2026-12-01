@@ -12,6 +12,8 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
 from db.session import get_session
+from repositories.accounts import AccountsRepository
+from repositories.deals import DealsRepository
 from repositories.users import UserRepository
 from models import (
     FieldJob, FieldJobCreate, FieldJobUpdate,
@@ -156,12 +158,13 @@ async def get_operating_hours(account_id: str, current_user=Depends(get_current_
 
 
 @router.put("/field-services/accounts/{account_id}/operating-hours")
-async def update_operating_hours(account_id: str, data: OperatingHoursUpdate, current_user=Depends(get_current_user)):
+async def update_operating_hours(account_id: str, data: OperatingHoursUpdate, current_user=Depends(get_current_user),
+                                 pg: AsyncSession = Depends(get_session)):
     if not has_perm(current_user, "field_jobs.edit") and not has_perm(current_user, "field_jobs.edit.all"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
     db = get_db()
     # Verify account exists
-    account = await db.accounts.find_one({"account_id": account_id}, {"_id": 0, "name": 1})
+    account = await AccountsRepository(pg).get_account(account_id)
     if not account:
         raise HTTPException(status_code=404, detail="Account not found")
 
@@ -317,7 +320,7 @@ async def create_field_job(data: FieldJobCreate, pg: AsyncSession = Depends(get_
     users = UserRepository(pg)
 
     # Lookup account
-    account = await db.accounts.find_one({"account_id": data.account_id}, {"_id": 0, "name": 1, "assigned_sales_rep_id": 1})
+    account = await AccountsRepository(pg).get_account(data.account_id)
     if not account:
         raise HTTPException(status_code=404, detail="Account not found")
 
@@ -336,8 +339,8 @@ async def create_field_job(data: FieldJobCreate, pg: AsyncSession = Depends(get_
     # Deal name
     deal_name = None
     if data.deal_id:
-        deal = await db.deals.find_one({"deal_id": data.deal_id}, {"_id": 0, "name": 1})
-        deal_name = deal["name"] if deal else None
+        deal = await DealsRepository(pg).get_deal(data.deal_id)
+        deal_name = deal.name if deal else None
 
     # Validate schedule against operating hours via policy engine (if not overridden)
     if not data.schedule_override and data.scheduled_date:
@@ -398,10 +401,10 @@ async def create_field_job(data: FieldJobCreate, pg: AsyncSession = Depends(get_
     doc = {
         "job_id": job_id,
         **data.model_dump(),
-        "account_name": account["name"],
+        "account_name": account.name,
         "assigned_tech_name": tech_name,
         "assigned_pm_name": pm_name,
-        "assigned_sales_rep_id": account.get("assigned_sales_rep_id"),
+        "assigned_sales_rep_id": account.assigned_sales_rep_id,
         "deal_name": deal_name,
         "job_type_name": job_type_name,
         "total_cost": data.labor_cost + data.material_cost,
@@ -814,17 +817,18 @@ async def get_site_profile(account_id: str, current_user=Depends(get_current_use
 
 
 @router.put("/field-services/accounts/{account_id}/site-profile")
-async def update_site_profile(account_id: str, data: dict, current_user=Depends(get_current_user)):
+async def update_site_profile(account_id: str, data: dict, current_user=Depends(get_current_user),
+                              pg: AsyncSession = Depends(get_session)):
     """Update site infrastructure profile."""
     if not has_perm(current_user, "field_jobs.edit"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
     db = get_db()
-    account = await db.accounts.find_one({"account_id": account_id}, {"_id": 0, "name": 1})
+    account = await AccountsRepository(pg).get_account(account_id)
     if not account:
         raise HTTPException(status_code=404, detail="Account not found")
 
     data["account_id"] = account_id
-    data["account_name"] = account.get("name", "")
+    data["account_name"] = account.name if account.name is not None else ""
     data["updated_at"] = datetime.now(timezone.utc)
     data.pop("_id", None)
 
@@ -1060,7 +1064,8 @@ async def submit_survey_response(
 @router.post("/v2/field-services/jobs/{job_id}/generate-sow")
 async def generate_sow(
     job_id: str,
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session),
 ):
     """
     Auto-generate a Statement of Work from survey data.
@@ -1082,9 +1087,11 @@ async def generate_sow(
         raise HTTPException(status_code=400, detail="No survey data found. Submit survey first.")
     
     # Get account data
-    account = await db.accounts.find_one({"account_id": job["account_id"]}, {"_id": 0})
-    if not account:
+    account_model = await AccountsRepository(pg).get_account(job["account_id"])
+    if not account_model:
         raise HTTPException(status_code=404, detail="Account not found")
+    # Stored keys only, as the Mongo document was: sow_generator relies on .get(k, default).
+    account = account_model.model_dump(exclude_none=True)
     
     # Generate SOW
     from services.sow_generator import generate_sow_from_survey

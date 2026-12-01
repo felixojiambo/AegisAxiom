@@ -5,6 +5,7 @@ import logging
 from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
 from db.session import get_session
+from repositories.resource_types import ResourceTypesRepository
 from repositories.users import UserRepository
 from auth_helper import get_current_user, has_perm
 from models import (
@@ -348,7 +349,8 @@ async def add_contractor_resource_type(
     business_id: str,
     data: dict,
     db=Depends(get_db),
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session),
 ):
     """
     Add a resource type to contractor business.
@@ -365,10 +367,8 @@ async def add_contractor_resource_type(
 
     # Verify resource type exists in default_resource_types collection
     resource_type_id = data.get("resource_type_id")
-    resource_type = await db.default_resource_types.find_one(
-        {"name": resource_type_id, "is_active": True},
-        {"_id": 0}
-    )
+    rt_model = await ResourceTypesRepository(pg).get_resource_type(resource_type_id, active_only=True)
+    resource_type = rt_model.model_dump() if rt_model else None
     if not resource_type:
         raise HTTPException(status_code=404, detail="Resource type not found")
     

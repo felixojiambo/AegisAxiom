@@ -7,13 +7,21 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from db.migrated_collections import migrated_in
 from services.ai.data_fetcher import (
     _is_safe_field,
     build_aggregation_pipeline,
     format_summary,
+    label_aggregation_results,
+    normalize_aggregation_specs,
     run_aggregations,
     serialize,
 )
+
+# The Mongo aggregation path only serves collections still on Mongo. `deals`
+# moved to Postgres in Phase 3a, so the generic pipeline tests use zoho_deals
+# (Zoho mirror, Phase 10). Its own test below pins that it is unmigrated.
+UNMIGRATED_COLLECTION = "zoho_deals"
 
 
 def run(coro):
@@ -204,9 +212,13 @@ def _mock_db_with_results(rows):
 
 
 class TestRunAggregations:
+    def test_target_collection_is_unmigrated(self):
+        # If zoho_deals ever registers, these Mongo-path tests must move again.
+        assert migrated_in(UNMIGRATED_COLLECTION) is None
+
     def test_empty_aggregations(self):
         db = MagicMock()
-        result = run(run_aggregations(db, "deals", {}, []))
+        result = run(run_aggregations(db, UNMIGRATED_COLLECTION, {}, []))
         assert result == []
 
     def test_sum_by_stage(self):
@@ -216,7 +228,7 @@ class TestRunAggregations:
         ]
         db = _mock_db_with_results(rows)
         aggs = [{"field": "amount", "op": "sum", "group_by": "stage"}]
-        result = run(run_aggregations(db, "deals", {}, aggs))
+        result = run(run_aggregations(db, UNMIGRATED_COLLECTION, {}, aggs))
 
         assert len(result) == 1
         assert result[0]["label"] == "sum of amount by stage"
@@ -229,7 +241,7 @@ class TestRunAggregations:
         rows = [{"_id": None, "value": 42}]
         db = _mock_db_with_results(rows)
         aggs = [{"op": "count", "group_by": None}]
-        result = run(run_aggregations(db, "deals", {}, aggs))
+        result = run(run_aggregations(db, UNMIGRATED_COLLECTION, {}, aggs))
 
         assert len(result) == 1
         assert result[0]["label"] == "count"
@@ -239,7 +251,7 @@ class TestRunAggregations:
         rows = [{"_id": None, "value": 1234.56789}]
         db = _mock_db_with_results(rows)
         aggs = [{"field": "amount", "op": "avg", "group_by": None}]
-        result = run(run_aggregations(db, "deals", {}, aggs))
+        result = run(run_aggregations(db, UNMIGRATED_COLLECTION, {}, aggs))
 
         assert result[0]["results"][0]["value"] == 1234.57
 
@@ -247,7 +259,7 @@ class TestRunAggregations:
         rows = [{"_id": f"group_{i}", "value": i} for i in range(600)]
         db = _mock_db_with_results(rows)
         aggs = [{"op": "count", "group_by": "name"}]
-        result = run(run_aggregations(db, "deals", {}, aggs))
+        result = run(run_aggregations(db, UNMIGRATED_COLLECTION, {}, aggs))
 
         assert len(result[0]["results"]) == 500
         assert "(showing top 500)" in result[0]["label"]
@@ -259,8 +271,115 @@ class TestRunAggregations:
         db.__getitem__ = MagicMock(return_value=collection)
 
         aggs = [{"field": "amount", "op": "sum", "group_by": None}]
-        result = run(run_aggregations(db, "deals", {}, aggs))
+        result = run(run_aggregations(db, UNMIGRATED_COLLECTION, {}, aggs))
         assert result == []
+
+
+# ──────────────────────────────────────────────
+#  Migrated-collection guard (Phase 3a D28)
+# ──────────────────────────────────────────────
+
+class TestRunAggregationsRefusesMigrated:
+    def test_mongo_aggregation_on_deals_is_rejected(self):
+        """deals is on Postgres (Phase 3a): a Mongo pipeline would aggregate an empty
+        dead collection, so run_aggregations must fail loudly before touching db."""
+        assert migrated_in("deals") == "3a"
+        db = MagicMock()
+        aggs = [{"field": "amount", "op": "sum", "group_by": "stage"}]
+        with pytest.raises(ValueError, match="deals.*PostgreSQL.*Phase 3a"):
+            run(run_aggregations(db, "deals", {}, aggs))
+        db.__getitem__.assert_not_called()
+
+
+# ──────────────────────────────────────────────
+#  Deals aggregation through repositories/ai_query.py (Postgres)
+# ──────────────────────────────────────────────
+
+async def _seed_deals(pg_session):
+    from repositories.accounts import AccountsRepository
+    from repositories.deals import DealsRepository
+
+    await AccountsRepository(pg_session).create_account({"account_id": "acc_df_1", "name": "Acme DF"})
+    await DealsRepository(pg_session).create_deals([
+        {"deal_id": "deal_df_1", "account_id": "acc_df_1", "name": "Acme Renewal", "stage": "Closed Won",
+         "amount": 500000, "deal_owner_id": "u_df_1", "deal_owner_name": "Ana"},
+        {"deal_id": "deal_df_2", "account_id": "acc_df_1", "name": "Acme Expansion", "stage": "Closed Won",
+         "amount": 1234.56789, "deal_owner_id": "u_df_2", "deal_owner_name": "Ben"},
+        {"deal_id": "deal_df_3", "account_id": "acc_df_1", "name": "Beta New", "stage": "Prospecting",
+         "amount": 200000, "deal_owner_id": "u_df_2", "deal_owner_name": "Ben"},
+    ])
+    return DealsRepository(pg_session)
+
+
+@pytest.mark.asyncio
+async def test_deals_sum_by_stage_matches_mongo_shape(pg_session):
+    """The port of run_aggregations(db, "deals", ...): same labels and result shape,
+    groups ordered by value descending ($sort {value: -1})."""
+    from repositories.ai_query import AiQuery
+    from repositories.scopes import RowScope
+
+    repo = await _seed_deals(pg_session)
+    specs = normalize_aggregation_specs([{"field": "amount", "op": "sum", "group_by": "stage"}])
+    result = label_aggregation_results(await repo.aggregate_for_ai(RowScope.all(), AiQuery(), specs))
+
+    assert result == [{
+        "label": "sum of amount by stage",
+        "op": "sum", "field": "amount", "group_by": "stage",
+        "results": [
+            {"group": "Closed Won", "value": 501234.57},
+            {"group": "Prospecting", "value": 200000},
+        ],
+    }]
+
+
+@pytest.mark.asyncio
+async def test_deals_count_overall_and_empty_match(pg_session):
+    from repositories.ai_query import AiQuery
+    from repositories.scopes import RowScope
+
+    repo = await _seed_deals(pg_session)
+    specs = normalize_aggregation_specs([{"op": "count", "group_by": None}])
+    result = label_aggregation_results(await repo.aggregate_for_ai(RowScope.all(), AiQuery(), specs))
+    assert result[0]["label"] == "count"
+    assert result[0]["results"] == [{"group": "Total", "value": 3}]
+
+    # Mongo's {$group: {_id: null}} emitted no row for an empty match.
+    none_match = AiQuery(in_filters=(("stage", ("Closed Lost",)),))
+    empty = await repo.aggregate_for_ai(RowScope.all(), none_match, specs)
+    assert empty[0]["results"] == []
+
+
+@pytest.mark.asyncio
+async def test_deals_aggregate_respects_scope_and_query(pg_session):
+    from repositories.ai_query import AiQuery
+    from repositories.scopes import RowScope
+
+    repo = await _seed_deals(pg_session)
+    specs = normalize_aggregation_specs([{"field": "amount", "op": "avg", "group_by": None}])
+
+    own = await repo.aggregate_for_ai(RowScope.own("u_df_2"), AiQuery(name_terms=("acme",), name_fields=("name",)), specs)
+    assert own[0]["results"] == [{"group": "Total", "value": 1234.57}]
+
+    assert (await repo.aggregate_for_ai(RowScope.none(), AiQuery(), specs))[0]["results"] == []
+
+
+@pytest.mark.asyncio
+async def test_deals_aggregate_rejects_non_column_and_non_numeric_specs(pg_session):
+    """Whitelist: LLM-chosen names must be scalar columns; sum/avg need a numeric one.
+    Invalid specs are skipped (as build_aggregation_pipeline skipped unsafe ones)."""
+    from repositories.ai_query import AiQuery
+    from repositories.scopes import RowScope
+
+    repo = await _seed_deals(pg_session)
+    specs = normalize_aggregation_specs([
+        {"field": "not_a_column", "op": "sum", "group_by": None},
+        {"field": "amount", "op": "sum", "group_by": "deal_types"},   # JSONB
+        {"field": "name", "op": "sum", "group_by": None},             # TEXT
+        {"field": "amount", "op": "max", "group_by": "deal_owner_name"},
+    ])
+    result = await repo.aggregate_for_ai(RowScope.all(), AiQuery(), specs)
+    assert [(r["op"], r["field"], r["group_by"]) for r in result] == [("max", "amount", "deal_owner_name")]
+    assert result[0]["results"] == [{"group": "Ana", "value": 500000}, {"group": "Ben", "value": 200000}]
 
 
 # ──────────────────────────────────────────────

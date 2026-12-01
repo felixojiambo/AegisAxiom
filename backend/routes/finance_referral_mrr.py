@@ -33,9 +33,12 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, ConfigDict
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from auth_helper import get_current_user, has_perm
 from database import get_db
+from db.session import get_session
+from repositories.commissions import CommissionsRepository
 from models import gen_id
 from middleware.ai_authz import require_ai_permission
 from middleware.tenant_scoping import get_current_tenant_id, require_root_tenant
@@ -564,6 +567,7 @@ async def parse_csv(
     period: Optional[str] = Form(None),
     current_user=Depends(get_current_user),
     tenant_id: str = Depends(get_current_tenant_id),
+    pg: AsyncSession = Depends(get_session),
 ):
     """Parse an uploaded CSV, match account numbers to deals, and auto-create commission records.
 
@@ -672,10 +676,8 @@ async def parse_csv(
         for matched_row in matched_rows:
             deal_id = matched_row["deal_id"]
             if deal_id not in commission_plans_cache:
-                plan = await db["commissions"].find_one(
-                    {"deal_id": deal_id, "tiers": {"$exists": True}}, {"_id": 0}
-                )
-                commission_plans_cache[deal_id] = plan
+                plan = await CommissionsRepository(pg).get_plan_for_deal(deal_id)
+                commission_plans_cache[deal_id] = plan.model_dump() if plan else None
 
         commissions_created = 0
         commissions_skipped = 0
@@ -734,14 +736,9 @@ async def parse_csv(
                     )
 
                     # Duplicate check in commissions collection
-                    existing_in_main = await db["commissions"].find_one(
-                        {
-                            "source": "referral_mrr",
-                            "deal_id": deal_id,
-                            "account_number": account_num,
-                            "user_id": user_split_id,
-                            "period": period,
-                        }
+                    existing_in_main = await CommissionsRepository(pg).find_referral_line(
+                        source="referral_mrr", deal_id=deal_id, account_number=account_num,
+                        user_id=user_split_id, period=period,
                     )
                     if existing_in_main:
                         logger.info("Skipping duplicate commission for user %s", user_split_name)
@@ -771,8 +768,11 @@ async def parse_csv(
                         "created_at": _utc_now_iso(),
                         "created_by": caller_id,
                     }
+                    # Postgres row first (TIMESTAMPTZ created_at; the Mongo doc keeps the ISO string).
+                    await CommissionsRepository(pg).create_commission(
+                        {**user_comm_doc, "created_at": datetime.fromisoformat(user_comm_doc["created_at"])}
+                    )
                     await db["local_commissions"].insert_one(user_comm_doc)
-                    await db["commissions"].insert_one(user_comm_doc)
                     commissions_created += 1
 
         logger.info(
@@ -815,6 +815,7 @@ async def commit_commissions(
     request: Request,
     current_user=Depends(get_current_user),
     tenant_id: str = Depends(get_current_tenant_id),
+    pg: AsyncSession = Depends(get_session),
 ):
     """Commit matched commission rows to the database.
 
@@ -868,9 +869,10 @@ async def commit_commissions(
                 committed_records.append(ref_record_id)
 
                 if deal_id:
-                    commission_plan = await db["commissions"].find_one(
-                        {"deal_id": deal_id}, {"_id": 0}
-                    )
+                    # Mongo read the first commissions doc for the deal and used it only
+                    # if it had tiers; the plan row (kind=plan, D25) is that document.
+                    _plan = await CommissionsRepository(pg).get_plan_for_deal(deal_id)
+                    commission_plan = _plan.model_dump() if _plan else None
                     if commission_plan and commission_plan.get("tiers"):
                         for tier in commission_plan["tiers"]:
                             for user_split in tier.get("users", []):

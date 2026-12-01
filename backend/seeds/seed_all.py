@@ -82,6 +82,14 @@ DEAL_IDS = [f"deal_test_{i:03d}" for i in range(1, 3)]
 # Contracts
 CONTRACT_IDS = [f"ctr_test_{i:03d}" for i in range(1, 4)]
 
+# Contract-capture fixtures (Phase 3a D48/D50). Ids are the ones the API generated
+# when the rows were first created, because contracts/captures/contract_detail.json
+# requests this contract by id. Neither row carries is_test_data: the contract
+# create route never stores it (KD4) and partner_applications has no such column,
+# so clean() removes both by id.
+CAPTURE_CONTRACT_ID = "contract_95d1f9c78585"
+CAPTURE_PARTNER_APP_ID = "app_a84305b064d3"
+
 # Projects (legacy)
 PROJ_IDS = [f"proj_test_{i:03d}" for i in range(1, 4)]
 
@@ -393,6 +401,49 @@ def build_contracts() -> list[dict]:
             "created_at": ts(-25 + i * 5), "is_test_data": True,
         })
     return contracts
+
+
+def build_capture_contract() -> dict:
+    """D48/D50: an active contract linked to deal_test_001, stored with exactly the
+    keys POST /api/contracts wrote (contract_detail and contracts_deal_pipeline
+    captures read it)."""
+    now = ts(0)
+    return {
+        "contract_id": CAPTURE_CONTRACT_ID, "name": "D48 capture contract",
+        "account_id": ACC_1, "account_name": "Wayne Enterprises",
+        "contract_type": "fixed_fee", "service_category": "", "status": "active",
+        "deal_ids": [DEAL_IDS[0]], "project_ids": [],
+        "assigned_sales_rep_id": None, "assigned_agent_id": None,
+        "start_date": None, "end_date": None, "notes": "",
+        "created_by": UID_ADMIN, "created_at": now, "updated_at": now,
+        "products": [], "total_amount": 0, "amount_invoiced": 0, "milestones": [],
+        "ap_summary": {
+            "total_cost_estimate": 0, "billed_to_date": 0, "outstanding": 0,
+            "resources_assigned": 0, "note": "No resources assigned - unable to estimate costs",
+            "forecast_monthly": 0,
+        },
+        "ar_summary": {
+            "total_contract_value": 0, "invoiced_to_date": 0, "outstanding": 0,
+            "milestones_total": 0, "milestones_completed": 0, "forecast_monthly": 0,
+        },
+        "margin_summary": {
+            "gross_margin_dollars": 0, "gross_margin_percent": 0, "margin_health": "low",
+            "health_color": "orange", "total_ar": 0, "total_ap": 0,
+        },
+    }
+
+
+def build_capture_partner_application() -> dict:
+    """D48/D50: one pending partner application (partner_applications_list capture).
+    Synthetic; the domain is not .test because EmailStr rejects reserved TLDs."""
+    return {
+        "application_id": CAPTURE_PARTNER_APP_ID, "company_name": "D48 Capture Partners",
+        "contact_name": "Dee Fortyeight", "email": "d48.partner@aegisaxiom-capture.com",
+        "phone": "555-0148", "website": "https://aegisaxiom-capture.com",
+        "business_description": "Synthetic application for contract capture (D48).",
+        "services_interested": ["field_services"], "status": "pending",
+        "applied_at": ts(0), "reviewed_at": None, "reviewed_by": None, "notes": None,
+    }
 
 
 def build_projects() -> list[dict]:
@@ -1030,46 +1081,85 @@ def build_opportunity_line_items() -> list[dict]:
 # CLEANUP + SEED
 # =========================================================================
 
-# `users` is NOT here: it lives in Postgres since Phase 2a and is replaced via
-# UserRepository in _replace_test_users_pg (Phase 3, D17).
+# Mongo collections seed_all still writes. `users` (Phase 2a) and the Phase 3a
+# collections are NOT here: they live in Postgres and go through their
+# repositories (D17, D7). The dynamic clean()/insert() helpers below refuse any
+# collection in the migrated registry with the workflow guard's own check, so a
+# migrated name added back here fails loudly instead of writing a dead copy.
 COLLECTIONS_TO_CLEAN = [
     ("contractor_businesses", "is_test_data"),
-    ("accounts", "is_test_data"),
-    ("contacts", "is_test_data"),
-    ("opportunities", "is_test_data"),
-    ("deals", "is_test_data"),
     ("contracts", "is_test_data"),
     ("projects", "is_test_data"),
     ("pm_projects", "is_test_data"),
     ("pm_milestones", None),        # cleaned by project_id linkage
     ("pm_tasks", None),             # cleaned by project_id linkage
     ("time_entries", "is_test_data"),
-    ("commissions", "is_test_data"),
     ("invoices", "is_test_data"),
     ("ap_bills", "is_test_data"),
     ("field_jobs", "is_test_data"),
-    ("dashboards", "is_test_data"),
     ("pm_dashboards", "is_test_data"),
     ("opportunity_resource_assignments", "is_test_data"),
     ("opportunity_line_items", "is_test_data"),
 ]
 
 
+def _refuse_migrated(collection: str) -> None:
+    """The workflow guard's check (db/migrated_collections.json), Phase 3 D7."""
+    from db.migrated_collections import migrated_in
+    phase = migrated_in(collection)
+    if phase is not None:
+        raise RuntimeError(
+            f"seed_all: '{collection}' is on PostgreSQL (Phase {phase}); "
+            "write it through its repository, not db[collection]"
+        )
+
+
+async def _clean_pg() -> dict[str, int]:
+    """Delete Phase 3a test rows in Postgres (one transaction)."""
+    from db.session import get_sessionmaker
+    from repositories.accounts import AccountsRepository
+    from repositories.commissions import CommissionsRepository
+    from repositories.contacts import ContactsRepository
+    from repositories.dashboards import DashboardsRepository
+    from repositories.deals import DealsRepository
+    from repositories.partner_applications import PartnerApplicationsRepository
+    from repositories.opportunities import OpportunitiesRepository
+
+    counts: dict[str, int] = {}
+    async with get_sessionmaker()() as pg:
+        async with pg.begin():
+            counts["commissions"] = await CommissionsRepository(pg).delete_test_commissions()
+            counts["deals"] = await DealsRepository(pg).delete_test_deals()
+            counts["contacts"] = await ContactsRepository(pg).delete_test_contacts()
+            counts["opportunities"] = await OpportunitiesRepository(pg).delete_test_opportunities()
+            counts["dashboards"] = await DashboardsRepository(pg).delete_test_dashboards()
+            counts["accounts"] = await AccountsRepository(pg).delete_test_accounts()
+            counts["partner_applications"] = int(
+                await PartnerApplicationsRepository(pg).delete_application(CAPTURE_PARTNER_APP_ID))
+    return counts
+
+
 async def clean(db) -> dict[str, int]:
     """Delete all test data. Returns counts per collection."""
-    counts: dict[str, int] = {}
+    counts: dict[str, int] = await _clean_pg()
 
     # Milestones and tasks need project-based cleanup
     pm_proj_ids = PMPROJ_IDS
     for coll_name in ("pm_milestones", "pm_tasks"):
+        _refuse_migrated(coll_name)
         r = await db[coll_name].delete_many({"project_id": {"$in": pm_proj_ids}})
         counts[coll_name] = r.deleted_count
 
     for coll_name, flag in COLLECTIONS_TO_CLEAN:
         if flag is None:
             continue  # already handled above
+        _refuse_migrated(coll_name)
         r = await db[coll_name].delete_many({flag: True})
         counts[coll_name] = r.deleted_count
+
+    # D50: the capture contract has no is_test_data (KD4); remove it by id.
+    r = await db["contracts"].delete_many({"contract_id": CAPTURE_CONTRACT_ID})
+    counts["contracts"] = counts.get("contracts", 0) + r.deleted_count
 
     return counts
 
@@ -1093,6 +1183,38 @@ async def _replace_test_users_pg(users: list[dict]) -> int:
             for u in users:
                 await repo.create_user(u)
     return len(users)
+
+
+async def _insert_crm_pg() -> dict[str, int]:
+    """Phase 3a collections through their repositories, one transaction (D7).
+
+    Order respects the one FK (deals.account_id -> accounts).
+    """
+    from db.session import get_sessionmaker
+    from repositories.accounts import AccountsRepository
+    from repositories.commissions import CommissionsRepository
+    from repositories.contacts import ContactsRepository
+    from repositories.dashboards import DashboardsRepository
+    from repositories.deals import DealsRepository
+    from repositories.partner_applications import PartnerApplicationsRepository
+    from repositories.opportunities import OpportunitiesRepository
+
+    out: dict[str, int] = {}
+    async with get_sessionmaker()() as pg:
+        async with pg.begin():
+            out["accounts"] = await AccountsRepository(pg).create_accounts(build_accounts())
+            out["contacts"] = await ContactsRepository(pg).create_contacts(build_contacts())
+            out["opportunities"] = await OpportunitiesRepository(pg).create_opportunities(build_opportunities())
+            out["deals"] = await DealsRepository(pg).create_deals(build_deals())
+            out["commissions"] = await CommissionsRepository(pg).create_commissions(build_commissions())
+            dashboards = 0
+            for d in build_dashboards():
+                await DashboardsRepository(pg).create_dashboard(d)
+                dashboards += 1
+            out["dashboards"] = dashboards
+            await PartnerApplicationsRepository(pg).create_application(build_capture_partner_application())
+            out["partner_applications"] = 1
+    return out
 
 
 async def seed_all():
@@ -1133,6 +1255,7 @@ async def seed_all():
     async def insert(collection: str, docs: list[dict]):
         if not docs:
             return
+        _refuse_migrated(collection)
         # Strip _id to let Mongo generate it
         for d in docs:
             d.pop("_id", None)
@@ -1144,21 +1267,18 @@ async def seed_all():
     summary["users (postgres)"] = n_users
     print(f"  + users (postgres): {n_users} rows")
     await insert("contractor_businesses", build_contractor_businesses())
-    await insert("accounts", build_accounts())
-    await insert("contacts", build_contacts())
-    await insert("opportunities", build_opportunities())
-    await insert("deals", build_deals())
-    await insert("contracts", build_contracts())
+    for coll, n in (await _insert_crm_pg()).items():
+        summary[f"{coll} (postgres)"] = n
+        print(f"  + {coll} (postgres): {n} rows")
+    await insert("contracts", [*build_contracts(), build_capture_contract()])
     await insert("projects", build_projects())
     await insert("pm_projects", build_pm_projects())
     await insert("pm_milestones", build_pm_milestones())
     await insert("pm_tasks", build_pm_tasks())
     await insert("time_entries", build_time_entries())
-    await insert("commissions", build_commissions())
     await insert("invoices", build_ar_invoices())
     await insert("ap_bills", build_ap_bills())
     await insert("field_jobs", build_field_jobs())
-    await insert("dashboards", build_dashboards())
     await insert("pm_dashboards", build_pm_dashboards())
     await insert("opportunity_resource_assignments", build_opportunity_resource_assignments())
     await insert("opportunity_line_items", build_opportunity_line_items())

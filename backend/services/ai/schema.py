@@ -10,6 +10,8 @@ the results. Field descriptions are resolved with a 3-tier fallback:
 import logging
 from datetime import datetime
 
+from db.migrated_collections import migrated_in
+
 logger = logging.getLogger(__name__)
 
 # Module-level cache: {collection_name: {field_name: inferred_type_str}}
@@ -50,6 +52,10 @@ async def discover(db, collections: list[str] = None):
             collections = await db.list_collection_names()
 
         for name in collections:
+            # D45: a migrated collection's Mongo copy is dead data. Skip it so
+            # the AI never sees it. Describing the Postgres tables is Phase 8.
+            if migrated_in(name):
+                continue
             fields: dict[str, str] = {}
             # Sample up to 5 docs to get a broader view of fields
             docs = await db[name].find({}, {"_id": 0}).limit(5).to_list(5)

@@ -380,73 +380,53 @@ def require_roles(*roles):
 
 # ---- RBAC Filter Functions (permission-driven) ----
 
-async def get_deal_filter(user) -> dict:
-    # Admins see everything
+# ---- Phase 3 D28: explicit repository scopes (replace the Mongo filter dicts) ----
+# Each mirrors, branch for branch, the Mongo dict builder it replaced
+# (get_deal_filter / get_account_filter / get_commission_filter, deleted in
+# Phase 3a step 4 when their last caller switched).
+
+async def _contractor_account_ids(user) -> list:
+    db = get_db()
+    # contracts_legacy_read (Mongo; deleted in Phase 4a, when contracts migrate): contractor scope resolved from db.contracts. Read-only. (Phase 3 D30)
+    contracts = await db.contracts.find(
+        {"resources.user_id": user.user_id},
+        {"_id": 0, "account_id": 1}
+    ).to_list(1000)
+    return [c["account_id"] for c in contracts if c.get("account_id")]
+
+
+async def get_deal_scope(user):
+    """RowScope for ``deals`` (was ``get_deal_filter``)."""
+    from repositories.scopes import RowScope
     if has_perm(user, "deals.view.all"):
-        return {}
-    
-    # Contractors: filter by contracts they're assigned to
+        return RowScope.all()
     if user.role == "contractor":
-        # Get all contract IDs where contractor is in resources
-        db = get_db()
-        # contracts_legacy_read (Mongo; deleted in Phase 4a, when contracts migrate): contractor scope resolved from db.contracts. Read-only. (Phase 3 D30)
-        contracts = await db.contracts.find(
-            {"resources.user_id": user.user_id},
-            {"_id": 0, "account_id": 1}
-        ).to_list(1000)
-        account_ids = list(set([c["account_id"] for c in contracts if c.get("account_id")]))
-        if not account_ids:
-            return {"_id": {"$exists": False}}
-        return {"account_id": {"$in": account_ids}}
-    
-    # Sales reps, agents, customers: existing logic
-    elif has_perm(user, "deals.view.own"):
-        conditions = [{"deal_owner_id": user.user_id}, {"assigned_sales_rep_id": user.user_id}, {"assigned_agent_id": user.user_id}]
-        if user.account_id:
-            conditions.append({"account_id": user.account_id})
-        return {"$or": conditions}
-    
-    return {"_id": {"$exists": False}}
+        return RowScope.accounts(await _contractor_account_ids(user))
+    if has_perm(user, "deals.view.own"):
+        return RowScope.own(user.user_id, getattr(user, "account_id", None))
+    return RowScope.none()
 
 
-async def get_account_filter(user) -> dict:
-    # Admins see everything
+async def get_account_scope(user):
+    """RowScope for ``accounts`` (was ``get_account_filter``)."""
+    from repositories.scopes import RowScope
     if has_perm(user, "accounts.view.all"):
-        return {}
-    
-    # Contractors: filter by contracts they're assigned to
+        return RowScope.all()
     if user.role == "contractor":
-        # Get all account IDs from contracts where contractor is in resources
-        db = get_db()
-        # contracts_legacy_read (Mongo; deleted in Phase 4a, when contracts migrate): contractor scope resolved from db.contracts. Read-only. (Phase 3 D30)
-        contracts = await db.contracts.find(
-            {"resources.user_id": user.user_id},
-            {"_id": 0, "account_id": 1}
-        ).to_list(1000)
-        account_ids = list(set([c["account_id"] for c in contracts if c.get("account_id")]))
-        if not account_ids:
-            return {"_id": {"$exists": False}}
-        return {"account_id": {"$in": account_ids}}
-
-    elif has_perm(user, "accounts.view.own"):
-        conditions = [
-            {"assigned_sales_rep_id": user.user_id},
-            {"assigned_agent_id": user.user_id},
-            {"created_by": user.user_id},
-        ]
-        if user.account_id:
-            conditions.append({"account_id": user.account_id})
-        return {"$or": conditions}
-    
-    return {"_id": {"$exists": False}}
+        return RowScope.accounts(await _contractor_account_ids(user))
+    if has_perm(user, "accounts.view.own"):
+        return RowScope.own(user.user_id, getattr(user, "account_id", None))
+    return RowScope.none()
 
 
-def get_commission_filter(user) -> dict:
+def get_commission_scope(user):
+    """RowScope for ``commissions`` (was ``get_commission_filter``)."""
+    from repositories.scopes import RowScope
     if has_perm(user, "commissions.view.all"):
-        return {}
-    elif has_perm(user, "commissions.view.own"):
-        return {"user_id": user.user_id}
-    return {"_id": {"$exists": False}}
+        return RowScope.all()
+    if has_perm(user, "commissions.view.own"):
+        return RowScope.own(user.user_id)
+    return RowScope.none()
 
 
 async def get_invoice_filter(user) -> dict:

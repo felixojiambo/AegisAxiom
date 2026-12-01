@@ -161,7 +161,7 @@ phase_3a:
         deleted_at=None on every boot (workflow_seeds.py:377-403), so a definition
         left in the list would restore a soft-deleted row, and a removed definition
         alone leaves the stored rows live.
-      verify: "grep: 0 hits for sys_sow_auto_ in live backend code; after a boot with SKIP_STARTUP_SEEDS=false, workflow_rules has 0 rows (deleted or not) with these rule_ids"
+      verify: "D35 scope: (a) live backend code (CLAUDE.md §2 definition) outside services/workflow_seeds.py: 0 hits for sys_sow_auto_; (b) services/workflow_seeds.py: 0 hits inside SYSTEM_WORKFLOWS (no definition); hits allowed only in RETIRED_SYSTEM_WORKFLOW_IDS and its comments; params and decision records (.claude/) are out of scope and must name both ids. After a boot with SKIP_STARTUP_SEEDS=false, workflow_rules has 0 rows (deleted or not) with these rule_ids"
   shims_deleted: []
   commissions_discriminator:   # D25. Derived; the documents carry no discriminator field.
     column: "kind TEXT NOT NULL, indexed; NOT a model field and NOT returned on the DTO (writers never stored it, so returning it would add a key)"
@@ -179,9 +179,13 @@ phase_3a:
   behaviour_changes_to_declare_at_step_6:
     - "D26: products.distributor_id FK ON DELETE SET NULL (today a distributor delete leaves dangling ids)"
     - "D24: additive keys, present as null; listed by name per capture"
+    - "D41: deals.account_id is null (was \"\") for a Zoho deal with no account; affects deals_list, contracts_closed_won_deals, contracts_deal_pipeline, contract_detail deals[]"
+    - "D43a: a soft-deleted opportunity no longer moves stage on proposal mark-client-sent"
+    - "D43b: referral-MRR commit finds the deal commission plan directly (get_plan_for_deal), not the first commissions doc"
+    - "D44: extra null keys and +00:00 timestamps on the uncaptured endpoints (contracts closed-won-deals, deal-pipeline, detail deals[]; /finance/commissions; financials commissions routes; admin partner-applications), declared by name per capture"
   known_defects:               # recorded, NOT fixed in 3a
     - id: KD1
-      owner: "the phase that migrates workflow_rules (NOT yet assigned to any phase in postgres-migration-plan.md; flagged for the operator)"
+      owner: "Phase 8 (D31: workflow_rules, workflow_executions, automation_rules, triggered_alerts belong to Phase 8)"
       what: "workflow_scheduler.scan_date_field_triggers compares a datetime window against date fields stored as strings (deals.close_date, opportunities.close_date / desired_proposal_date), so date-triggered rules on these never match. After 3a the scan skips migrated collections with a warning (D27)."
       where: "services/workflow_scheduler.py:85"
     - id: KD2
@@ -192,6 +196,15 @@ phase_3a:
       owner: "whoever retires services/automation_engine.py"
       what: "assignee_opportunity_count calls count_documents without await (returns a coroutine) and filters on non-existent assigned_to and stages discovery/negotiation. 3a replaces it with explicit code returning the same value (D29)."
       where: "services/automation_engine.py:425"
+    - id: KD4
+      owner: "Phase 4 (contracts, D51)"
+      what: "POST /api/contracts ignores is_test_data: the created document never stores the key, so test contracts are invisible to test_only filters (contracts deal-pipeline) and to seed cleanup by flag."
+      where: "routes/contracts.py create_contract (doc construction)"
+  test_debt:                   # D52: recorded, NOT fixed in 3a
+    - id: TD1
+      owner: "Phase 2b (policies)"
+      what: "7 tests in tests/test_policy_target_discovery.py mock Mongo db.policies, but services/policy_engine reads Postgres since 2b. Outcomes depend on the database DATABASE_URL points at (empty DB: reads raise; migrated DB: reads succeed). Identical on dev and the 3a working tree against the same DB."
+      tests: "TestEvaluateForEventAllowPath::test_policies_for_different_module_returns_allow, TestEvaluateForEventDenyPath::test_block_policy_returns_deny, ::test_deny_includes_reason, TestEvaluateForEventFailClosed::test_get_policies_exception_propagates, TestListTargetsIngested::test_returns_ingested_targets_from_policy_targets_collection, TestListTargetsNoDuplicates::test_ingested_events_deduplicated_within_entity, TestListTargetsMissingCollection::test_missing_collection_returns_native_only"
   contract_endpoints:  # D9/D18: recorded Mongo-backed 2026-11-28 in contracts/captures/<name>.json
     - {path: "/api/accounts",                     capture: accounts_list}
     - {path: "/api/deals",                        capture: deals_list}
@@ -454,6 +467,138 @@ decisions:
     status: "implemented 2026-11-28: each annotated contracts_legacy_read (deleted in Phase 4a); CLAUDE.md shim table row added"
     evidence: "auth_helper.py get_deal_filter, get_account_filter, get_invoice_filter, get_job_filter, get_project_filter (x2)"
 
+  - date: "2026-11-28"
+    id: D31
+    decision: "workflow_rules, workflow_executions, automation_rules and triggered_alerts belong to Phase 8, so KD1 is owned by Phase 8. Update the Phase 8 block of postgres-migration-plan.md to match."
+    trigger: "D27/KD1 owner was unassigned in the plan"
+    status: "implemented 2026-11-28: KD1 owner = Phase 8; plan Phase 8 scope amended. FLAG: live code has no `workflow_executions`; it has workflow_rule_executions (4 sites) and workflow_date_trigger_log (2 sites). Recorded verbatim; the operator to confirm the names."
+    evidence: "AST/grep census: workflow_rules 24, automation_rules 17, triggered_alerts 9, workflow_rule_executions 4, workflow_date_trigger_log 2 sites"
+  - date: "2026-11-28"
+    id: D32
+    decision: "Contract fix: add support for opaque paths in capture files, where compare skips the shape of the named subtree. Mark items[].details as opaque in audit_list.json because audit details are a per-event payload by design. Record this as a harness change in its own commit, separate from 3a. Do not special-case audit inside the harness code."
+    trigger: "3a step-2 verify -All: contracts FAIL audit_list + items[].details.name (D22 dashboard.create audit event)"
+    status: "implemented 2026-11-28, uncommitted (the operator said 'do not commit'). Harness-commit file set: scripts/capture_contracts.py + contracts/captures/audit_list.json ONLY."
+    evidence: "capture_contracts.py: diff_shape(opaque=), load_opaque (unresolvable path = failure), record keeps/--opaque; audit_list.json +opaque: [items[].details]"
+  - date: "2026-11-28"
+    id: D33
+    decision: "Calls confirmed: (1) the is_active and deleted_at filters on never-written fields become no-ops, and opportunities.sows gets no column (behaviour unchanged); (2) the five create routes gaining null keys are approved, declared by name at step 6; (4) the AI aggregation method and the project reference count land in step 3 with their callers."
+    trigger: "phase3a-step2-notes.md judgement calls 2, 3, 5, 6"
+    status: "approved"
+    evidence: "phase3a-step2-notes.md"
+  - date: "2026-11-28"
+    id: D34
+    decision: "Timestamps: do not rely on returning plain dicts. Route every API timestamp through one serialization helper that emits +00:00, matching what 2b already shipped, and pin the format with a test."
+    trigger: "phase3a-step2-notes.md judgement call 4 (Pydantic JSON mode writes Z)"
+    status: "approved; helper = backend/services/api_time.py"
+    evidence: "live 2026-11-28: /api/roles, /api/audit, /api/admin/policies emit 'YYYY-MM-DDTHH:MM:SS.ffffff+00:00'. Mongo-era 3a baselines are naive ('…18:48:34.020000', no offset), so this is a declared VALUE change at step 6 (no shape change). Adjacent, not fixed: 2a /api/tenants and /api/auth/me emit 'Z'."
+  - date: "2026-11-30"
+    id: D35
+    decision: "D23: scope the sys_sow_auto check to live code and the workflow seeder only. Exclude params and decision records, which must name both IDs."
+    trigger: "phase_3a.retirements verify ('0 hits for sys_sow_auto_ in live backend code') vs the seeder's retirement list, which must name both ids to delete the stored rows, and the params/decision records, which must name them to record D20/D23"
+    status: "approved; retirements.verify restated per D35"
+    evidence: "services/workflow_seeds.py RETIRED_SYSTEM_WORKFLOW_IDS (+ its comment); .claude/skills/phase-cutover/params/phase3.yaml, .claude/plans/phase3-params-check.md"
+  - date: "2026-11-30"
+    id: D36
+    decision: "Contract ruling 1. Harness, own commit: the compare treats int and float as one JSON number type. Keep money columns as NUMERIC. Clarified 2026-11-30, after the operator was shown that 0006 had them as double precision: convert the money columns to NUMERIC now."
+    trigger: "3a step-3 verify -All: contracts int -> float retypes (deals/opportunities amount, commission amount_*, stats total_amount)"
+    status: "implemented 2026-11-30 (uncommitted): harness int/float = one number type; 0006 money columns NUMERIC (_m), ORM MONEY = Numeric(asdecimal=False) so Python sees float. Money set: deals/opportunities.amount, accounts.partner_total_revenue, products.cost_monthly/cost_one_time, default_resource_types.sell_rate, commissions.amount_owed/amount_paid/potential_amount/revenue/cost_value, commission_templates.cost_default. Rates/percentages stay double precision. Dev DB rebuilt instead of ALTERed (D40)."
+    evidence: "0006_crm_sales_core.py _f() = sa.Float; phase3a-step3-verify-all.txt"
+  - date: "2026-11-30"
+    id: D37
+    decision: "Contract ruling 2. Harness, same commit as D36: captures may declare additive keys, so a named key may be added without failing the compare. Declare the null additive keys now instead of at step 6, so the gate goes green and any new difference during steps 4 and 5 shows up."
+    trigger: "3a step-3 verify -All: contracts FAIL on D24 null additive keys"
+    status: "implemented 2026-11-30 (uncommitted): capture `additive` {path: shape}; compare suppresses a declared + only while the shape matches; `declare` mode; record drops absorbed declarations. Declared null: accounts_list 17, commission_plans_list 21, contacts_list 4, deals_list 15, opportunities_list 5. Harness-commit file set: scripts/capture_contracts.py + those 5 captures."
+    evidence: "phase3a-step3-verify-all.txt"
+  - date: "2026-11-30"
+    id: D38
+    decision: "Contract ruling 3. Responses never fabricate values. Where a key was not stored, emit null; never fill it with a model default. Fix partner_active_deals_count, partner_status, partner_total_revenue and probability. Show the writer that stores each one; if no writer stores it, it stays null."
+    trigger: "3a step-3 verify -All: accounts_list + partner_active_deals_count (int), partner_status (str), partner_total_revenue (float); contacts_list + probability (int)"
+    status: "implemented 2026-11-30 (uncommitted). Writers: partner_status = AccountUpdate (routes/crm.py update_account, non-None fields) + scripts/tag_partner_accounts.py:75; partner_active_deals_count = scripts/tag_partner_accounts.py:73 only; partner_total_revenue = scripts/tag_partner_accounts.py:74 only; no seeder stores any of them. Account model fields Optional = None; 0006 columns nullable, no default. probability: contacts only, see D39."
+    evidence: "phase3a-step3-verify-all.txt"
+  - date: "2026-11-30"
+    id: D39
+    decision: "Contract ruling 4. Show writer evidence for probability and zoho_deal_id on contacts. If no contact writer stores them, remove them from the contact model."
+    trigger: "3a step-3 verify -All: contacts_list + probability (int), + zoho_deal_id (null)"
+    status: "implemented 2026-11-30 (uncommitted). No contact writer stores probability or zoho_deal_id: routes/contacts.py create (explicit doc, contacts.py:210) and update (ContactUpdate), seeds/seed_contacts.py, seeds/seed_test_contacts.py (0 hits). Both were deal fields on the Mongo-era Contact model. Removed from models.Contact, ContactRow and 0006."
+    evidence: "phase3a-step3-verify-all.txt"
+  - date: "2026-11-30"
+    id: D40
+    decision: "Apply ruling 4 (D39) to assigned_agent_id and description on contacts as well. No contact writer stores them, so remove them from the contact model, the table definition and 0006. Dev database: do not ALTER; downgrade to 0005, upgrade to head, then re-run seed_all.py so dev matches the migration exactly."
+    trigger: "D39 report: contacts assigned_agent_id and description have no contact writer (declared null under D37 meanwhile)"
+    status: "implemented 2026-11-30 (uncommitted): assigned_agent_id + description removed from models.Contact, ContactRow, 0006; their D37 declarations removed from contacts_list. Dev DB: alembic downgrade 0005 -> upgrade head, python -m seeds.seed_all (99 docs; accounts 5 with partner_* null). verify -All PASS (phase3a-d40-verify-all.txt). Note: default_resource_types now 0 rows in dev (its startup seeder is not part of seed_all; was 12)."
+    evidence: "phase3a-writer-keys.json contacts: routes/contacts.py:210 (create) and :345 (update) store neither key; seeds/seed_contacts.py, seeds/seed_test_contacts.py: 0 hits"
+  - date: "2026-12-01"
+    id: D41
+    decision: "R-4.1, amends D26: make deals.account_id nullable and store NULL instead of an empty string for a Zoho deal with no account. Keep the foreign key and its cascade for deals that do have an account. Confirm deal list and detail queries use a left join to accounts so these deals still appear. Declare the change from empty string to null at step 6."
+    trigger: "phase3a-step4-notes.md R-4.1: zoho_service.sync_deals_from_zoho stores account_id '' which violates the D26 FK (NOT NULL + FK)"
+    status: "implemented 2026-12-01 (uncommitted): 0006 + DealRow + models.Deal account_id nullable, FK + CASCADE kept; zoho_service stores None. list_deals/get_deal read deals only (no join), so NULL-account deals list; contracts routes look accounts up separately. Dev DB rebuilt as D40 (downgrade 0005, upgrade head, seed_all). Tests: test_crm_deals_pg.py (null stored + listed, cascade, FK rejects unknown)."
+    evidence: "services/zoho_service.py sync_deals_from_zoho; 0006_crm_sales_core.py deals.account_id"
+  - date: "2026-12-01"
+    id: D42
+    decision: "Step 5 tests: port the 59 failing tests to the Postgres fixture by overriding get_session through the app dependency overrides, not by mocking a session. Check the two missing-file failures against dev; if they fail on dev too, record them as pre-existing and leave them. Run the full non-Postgres suite and report any failure that does not also fail on dev."
+    trigger: "phase3a-step4-notes.md 'For step 5': 59 Mongo-mock tests fail with 'Depends' object has no attribute 'execute'; 2 fail on files absent in the container"
+    status: "implemented 2026-12-01 (uncommitted): 59 tests ported via conftest pg_app_client (dependency_overrides[get_session] -> pg_session), all pass. Missing-file pair fails on dev too -> pre-existing, left. Full non-PG suite vs dev: see phase3a-step5-notes.md (20 tests in 3 files fail only on the working tree, all 3a-caused, reported not fixed)."
+    evidence: "phase3a-step4-notes.md"
+  - date: "2026-12-01"
+    id: D43
+    decision: "Approved as declared behaviour changes for step 6: (a) a soft-deleted opportunity no longer moves stage on proposal client-sent; (b) finance_referral_mrr commit looks up the deal's commission plan directly (get_plan_for_deal)."
+    trigger: "phase3a-step4-notes.md judgement calls 2 and 5"
+    status: "approved; listed in phase_3a.behaviour_changes_to_declare_at_step_6"
+    evidence: "routes/proposals.py mark_proposal_client_sent; routes/finance_referral_mrr.py commit_commissions"
+  - date: "2026-12-01"
+    id: D44
+    decision: "Uncaptured endpoints (contracts closed-won-deals / deal-pipeline / detail deals[], /finance/commissions, financials commissions routes, admin partner-applications): declare their extra null keys and +00:00 timestamp format at step 6, and record captures for them now so later phases catch regressions."
+    trigger: "phase3a-step4-notes.md judgement call 4"
+    status: "captures recorded 2026-12-01 (GET only): contracts_closed_won_deals, contracts_deal_pipeline, contract_detail, finance_commissions_list, finance_commissions_overview, commissions_list, commissions_summary, commissions_report, commission_detail, partner_applications_list. Mutating routes not captured (compare would replay them). Gaps: no dev contract has deal_ids (contract_detail has no deals key; deal_pipeline assigned.items empty); partner_applications empty in dev."
+    evidence: "phase3a-step4-notes.md"
+  - date: "2026-12-01"
+    id: D45
+    decision: "services/ai/schema.py: skip every collection in the migrated registry so the AI never sees dead Mongo copies. Describing the Postgres tables to the AI is Phase 8 work."
+    trigger: "phase3a-step4-notes.md adjacent item: schema.discover samples every Mongo collection"
+    status: "implemented 2026-12-01 (uncommitted): discover() skips migrated_in(name); pinned by tests/test_crm_3a_pins.py"
+    evidence: "services/ai/schema.py discover (list_collection_names)"
+  - date: "2026-12-01"
+    id: D46
+    decision: "approve_partner: confirm whether the second create_user raises on Postgres. If it does, fix it in its own commit with a test, separate from 3a."
+    trigger: "phase3a-step4-notes.md adjacent item: routes/admin.py approve_partner calls UserRepository.create_user twice with the same user_id"
+    status: "confirmed 2026-12-01: second create_user raises IntegrityError (users_pkey) -> 500 on every approval. Fixed (uncommitted, separate hunk in routes/admin.py approve_partner: duplicate call removed) + tests/test_admin_approve_partner_pg.py. Not committed: the operator commits it separately."
+    evidence: "routes/admin.py approve_partner"
+  - date: "2026-12-01"
+    id: D47
+    decision: "audit_list: declare event_type, outcome and severity optional in the capture. Absent is allowed, but a present value must keep its type."
+    trigger: "phase3a-step5-notes.md R-5.1: verify contracts FAIL audit_list (items[].event_type/outcome/severity 'removed'; login rows never store them and filled page 1)"
+    status: "implemented 2026-12-01 (uncommitted, harness): capture_contracts.py gains `optional` (compare skips the removal line for a declared path; a present value is still shape-compared; an unresolvable declaration fails; record keeps it; `declare --optional`). audit_list.json optional: items[].event_type, items[].outcome, items[].severity. Harness-commit file set: scripts/capture_contracts.py + contracts/captures/audit_list.json."
+    evidence: "dev audit_logs: 61 rows, 1 with event_type (row 58), page size 50"
+  - date: "2026-12-01"
+    id: D48
+    decision: "Capture gaps: create a contract with deal_ids and a partner application through the API, then re-record only contract_detail, contracts_deal_pipeline and partner_applications_list."
+    trigger: "phase3a-step5-notes.md R-5.2: no dev contract has deal_ids; dev has 0 partner applications"
+    status: "implemented 2026-12-01: POST /api/contracts -> contract_95d1f9c78585 (acc_test_001, deal_ids [deal_test_001], status active); POST /api/partners/apply -> app_a84305b064d3 (synthetic, d48.partner@aegisaxiom-capture.com; the .test TLD is rejected by EmailStr). Re-recorded contract_detail (path now /api/contracts/contract_95d1f9c78585), contracts_deal_pipeline (path now /api/contracts/deal-pipeline: with test_only=true the contract is excluded because create does not store is_test_data), partner_applications_list."
+    evidence: "contract_detail has no deals key; contracts_deal_pipeline assigned.items empty; partner_applications_list empty"
+  - date: "2026-12-01"
+    id: D49
+    decision: "Port the 20 working-tree-only failures the same way as the 59 (D42)."
+    trigger: "phase3a-step5-notes.md R-5.3: test_opportunity_close_date x9, TestContactsRBAC x8, TestContractRBACFix x2, test_commissions_plans_accessible x1"
+    status: "implemented 2026-12-01 (uncommitted): 20 ported + 1 more of the same class (TestContractRBACFix::test_no_perm_user_sees_nothing, TestClient on a PG route, order-dependent). test_sales_ops_cutover stage-filter ports drop their global database._db swap (it reset test_field_services_branch's module mock)."
+    evidence: "phase3a-step5-notes.md"
+  - date: "2026-12-01"
+    id: D50
+    decision: "Add the D48 rows to seed_all.py so a dev rebuild reproduces them: the contract linked to deal_test_001 and the partner application. Rebuild the dev database, re-run seed_all.py and confirm the captures still pass."
+    trigger: "phase3a-step6-notes.md: contract_detail and contracts_deal_pipeline depend on D48 rows that exist only in the current dev data"
+    status: "implemented 2026-12-01 (uncommitted): seeds/seed_all.py build_capture_contract (Mongo, fixed id, exact API key set, no is_test_data) + build_capture_partner_application (PartnerApplicationsRepository); clean() removes both by id (new PartnerApplicationsRepository.delete_application). Dev rebuilt (downgrade 0005, upgrade head, seed_all: 101 docs); second seed_all run idempotent. verify -All PASS incl. contracts 28/28 (phase3a-step7-verify-all.txt)."
+    evidence: "contract_95d1f9c78585 (Mongo contracts), app_a84305b064d3 (partner_applications)"
+  - date: "2026-12-01"
+    id: D51
+    decision: "Record contract creation ignoring is_test_data as a known defect owned by Phase 4."
+    trigger: "D48: POST /api/contracts with is_test_data=true stored no is_test_data key"
+    status: "approved; recorded in phase_3a.known_defects (KD4)"
+    evidence: "routes/contracts.py create_contract (doc built without is_test_data)"
+  - date: "2026-12-01"
+    id: D52
+    decision: "Record the 7 test_policy_target_discovery.py tests that still mock Mongo for policies as a 2b test debt item."
+    trigger: "phase3a-step6-notes.md: results depend on what DATABASE_URL points at; identical on dev and the working tree against the same DB"
+    status: "approved; recorded in phase_3a.test_debt (TD1)"
+    evidence: "tests/test_policy_target_discovery.py (mock db.policies; services/policy_engine reads Postgres since 2b)"
 handoff: >-
   Census 3a = STOP, ruled by D24-D30. Operator commits the inputs; then 3a step 2
   (migration + ORM models + repositories) begins. Plans-folder tracking (D21)

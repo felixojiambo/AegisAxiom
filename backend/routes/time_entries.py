@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
 from db.session import get_session
+from repositories.deals import DealsRepository
 from repositories.users import UserRepository
 from auth_helper import get_current_user, has_perm
 from services.audit_service import log_action
@@ -136,6 +137,7 @@ async def get_time_entries(
     account_id: Optional[str] = None,
     is_test_data: Optional[bool] = None,  # Filter for test data
     current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session),
 ):
     db = get_db()
     filt = {}
@@ -170,16 +172,9 @@ async def get_time_entries(
         
         # 3. Sales Reps/Deal Owners: See entries for contracts linked to their deals
         if current_user.role in ["sales_rep", "director"]:
-            my_deals = await db.deals.find(
-                {"$or": [
-                    {"deal_owner_id": current_user.user_id},
-                    {"assigned_sales_rep_id": current_user.user_id}
-                ]},
-                {"_id": 0, "deal_id": 1}
-            ).to_list(500)
-            
-            if my_deals:
-                my_deal_ids = [d["deal_id"] for d in my_deals]
+            my_deal_ids = await DealsRepository(pg).list_deal_ids_for_owner_or_rep(current_user.user_id)
+
+            if my_deal_ids:
                 # Find contracts linked to these deals
                 my_contracts = await db.contracts.find(
                     {"deal_ids": {"$in": my_deal_ids}},
@@ -192,13 +187,9 @@ async def get_time_entries(
         
         # 4. Agents of Record: See entries for contracts they're assigned to
         if current_user.role in ["agent", "director"]:
-            my_agent_deals = await db.deals.find(
-                {"assigned_agent_id": current_user.user_id},
-                {"_id": 0, "deal_id": 1}
-            ).to_list(500)
-            
-            if my_agent_deals:
-                my_agent_deal_ids = [d["deal_id"] for d in my_agent_deals]
+            my_agent_deal_ids = await DealsRepository(pg).list_deal_ids_for_agent(current_user.user_id)
+
+            if my_agent_deal_ids:
                 my_agent_contracts = await db.contracts.find(
                     {"deal_ids": {"$in": my_agent_deal_ids}},
                     {"_id": 0, "contract_id": 1}

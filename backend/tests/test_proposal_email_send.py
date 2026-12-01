@@ -35,6 +35,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from conftest import call_route, seed_opportunity
+
 
 os.environ.setdefault(
     "JWT_SECRET", "test-secret-for-unit-tests-only-not-for-production"
@@ -134,6 +136,32 @@ def _user(role="director", perms=None, tenant_id=None):
     )
 
 
+# ---------------------------------------------------------------------------
+# HTTP seam (Phase 3a step 5, D42). Opportunities live in Postgres, reached
+# through the get_session override; proposals and opportunity_sows stay on
+# the fake db, injected through the get_db override.
+# ---------------------------------------------------------------------------
+
+
+def _path(template, **params):
+    return template.format(**params)
+
+
+async def _api(make_client, db, user, method, path, *, body=None, params=None):
+    from database import get_db
+    from routes.proposals import router
+
+    return await call_route(make_client, [(router, "/api/sales-ops")], user, method, path,
+                            body=body, params=params, overrides={get_db: lambda: db})
+
+
+async def _seed_pg(pg_session, db):
+    """Copy the opportunities the Mongo fake held into Postgres."""
+    for opp in db.opportunities._rows:
+        await seed_opportunity(pg_session, **opp)
+
+
+
 def _setup(monkeypatch, *, proposal_doc, opportunity_doc=None, sow_docs=None, mail_result=None):
     proposals = _Coll([proposal_doc] if proposal_doc else [])
     opportunities = _Coll([opportunity_doc] if opportunity_doc else [])
@@ -179,8 +207,8 @@ def _setup(monkeypatch, *, proposal_doc, opportunity_doc=None, sow_docs=None, ma
 
 
 @pytest.mark.asyncio
-async def test_authorized_send_succeeds_when_mail_configured(monkeypatch):
-    from routes.proposals import send_proposal_email_route, ProposalSendEmailRequest
+async def test_authorized_send_succeeds_when_mail_configured(pg_session, pg_app_client, monkeypatch):
+    from routes.proposals import ProposalSendEmailRequest
 
     db, proposals = _setup(
         monkeypatch,
@@ -194,10 +222,9 @@ async def test_authorized_send_succeeds_when_mail_configured(monkeypatch):
             "attached_pdf": True,
         },
     )
+    await _seed_pg(pg_session, db)
     body = ProposalSendEmailRequest(recipients=["customer@acme.example.com"])
-    result = await send_proposal_email_route(
-        proposal_id="prop_001", body=body, db=db, current_user=_user(),
-    )
+    result = await _api(pg_app_client, db, _user(), "POST", _path("/api/sales-ops/proposals/{proposal_id}/send-email", proposal_id="prop_001"), body=body)
     assert result["status"] == "sent"
     # Sent metadata persisted on the proposal.
     persisted = await db.proposals.find_one({"proposal_id": "prop_001"})
@@ -270,8 +297,8 @@ def test_empty_recipients_rejected_by_pydantic():
 
 
 @pytest.mark.asyncio
-async def test_mail_not_configured_returns_503_and_marks_proposal(monkeypatch):
-    from routes.proposals import send_proposal_email_route, ProposalSendEmailRequest
+async def test_mail_not_configured_returns_503_and_marks_proposal(pg_session, pg_app_client, monkeypatch):
+    from routes.proposals import ProposalSendEmailRequest
     db, proposals = _setup(
         monkeypatch,
         proposal_doc=_proposal(),
@@ -281,12 +308,11 @@ async def test_mail_not_configured_returns_503_and_marks_proposal(monkeypatch):
             "attached_pdf": False,
         },
     )
+    await _seed_pg(pg_session, db)
     body = ProposalSendEmailRequest(recipients=["customer@acme.example.com"])
     from fastapi import HTTPException
     with pytest.raises(HTTPException) as ei:
-        await send_proposal_email_route(
-            proposal_id="prop_001", body=body, db=db, current_user=_user(),
-        )
+        await _api(pg_app_client, db, _user(), "POST", _path("/api/sales-ops/proposals/{proposal_id}/send-email", proposal_id="prop_001"), body=body)
     assert ei.value.status_code == 503
     detail = ei.value.detail
     assert isinstance(detail, dict)
@@ -300,8 +326,8 @@ async def test_mail_not_configured_returns_503_and_marks_proposal(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_mail_failure_returns_502_and_marks_proposal(monkeypatch):
-    from routes.proposals import send_proposal_email_route, ProposalSendEmailRequest
+async def test_mail_failure_returns_502_and_marks_proposal(pg_session, pg_app_client, monkeypatch):
+    from routes.proposals import ProposalSendEmailRequest
     db, proposals = _setup(
         monkeypatch,
         proposal_doc=_proposal(),
@@ -313,12 +339,11 @@ async def test_mail_failure_returns_502_and_marks_proposal(monkeypatch):
             "attached_pdf": True,
         },
     )
+    await _seed_pg(pg_session, db)
     body = ProposalSendEmailRequest(recipients=["customer@acme.example.com"])
     from fastapi import HTTPException
     with pytest.raises(HTTPException) as ei:
-        await send_proposal_email_route(
-            proposal_id="prop_001", body=body, db=db, current_user=_user(),
-        )
+        await _api(pg_app_client, db, _user(), "POST", _path("/api/sales-ops/proposals/{proposal_id}/send-email", proposal_id="prop_001"), body=body)
     assert ei.value.status_code == 502
     detail = ei.value.detail
     assert detail["code"] == "email_send_failed"

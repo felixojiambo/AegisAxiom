@@ -11,6 +11,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
 from db.session import get_session
+from repositories.accounts import AccountsRepository
+from repositories.commissions import CommissionsRepository
+from repositories.deals import DealsRepository
+from repositories.partner_applications import PartnerApplicationsRepository
 from repositories.roles import RolesRepository
 from repositories.users import UserRepository
 from repositories.tenants import TenantRepository
@@ -19,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
 from models import UserInvite, PartnerApplicationCreate, UserUpdateRequest, PartnerRejectRequest
+from services.api_time import api_doc
 from auth_helper import get_current_user, create_invite_token, hash_password, has_perm, get_frontend_url
 from middleware.ai_authz import require_ai_permission
 from seeds.seed_tenants import SIMPLIMETA_ROOT_TENANT_ID
@@ -503,12 +508,10 @@ async def resend_invite(user_id: str, request: Request, current_user=Depends(get
 # ---- PARTNER APPLICATIONS ----
 
 @router.get("/partner-applications")
-async def get_partner_apps(current_user=Depends(get_current_user)):
+async def get_partner_apps(current_user=Depends(get_current_user), pg: AsyncSession = Depends(get_session)):
     if not has_perm(current_user, "partner_apps.view"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    db = get_db()
-    apps = await db.partner_applications.find({}, {"_id": 0}).sort("applied_at", -1).to_list(200)
-    return apps
+    return [api_doc(a) for a in await PartnerApplicationsRepository(pg).list_applications(limit=200)]
 
 
 @router.put("/partner-applications/{app_id}/approve")
@@ -517,9 +520,10 @@ async def approve_partner(app_id: str, request: Request, current_user=Depends(ge
     if not has_perm(current_user, "partner_apps.approve"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
     db = get_db()
-    app = await db.partner_applications.find_one({"application_id": app_id}, {"_id": 0})
-    if not app:
+    _app = await PartnerApplicationsRepository(pg).get_application(app_id)
+    if not _app:
         raise HTTPException(status_code=404, detail="Application not found")
+    app = _app.model_dump()
 
     user_id = f"user_{uuid.uuid4().hex[:12]}"
     invite_token = create_invite_token(app["email"], user_id)
@@ -561,11 +565,8 @@ async def approve_partner(app_id: str, request: Request, current_user=Depends(ge
             "created_at": datetime.now(timezone.utc),
         }
     )
-    await db.partner_applications.update_one(
-        {"application_id": app_id},
-        {"$set": {"status": "approved", "reviewed_at": datetime.now(timezone.utc),
-                  "reviewed_by": current_user.user_id}},
-    )
+    await PartnerApplicationsRepository(pg).review(
+        app_id, status="approved", reviewed_by=current_user.user_id, at=datetime.now(timezone.utc))
     frontend_url = get_frontend_url(request)
     invite_link = f"{frontend_url}/accept-invite?token={invite_token}"
     try:
@@ -577,18 +578,18 @@ async def approve_partner(app_id: str, request: Request, current_user=Depends(ge
 
 
 @router.put("/partner-applications/{app_id}/reject")
-async def reject_partner(app_id: str, data: PartnerRejectRequest, current_user=Depends(get_current_user)):
+async def reject_partner(app_id: str, data: PartnerRejectRequest, current_user=Depends(get_current_user),
+                         pg: AsyncSession = Depends(get_session)):
     if not has_perm(current_user, "partner_apps.approve"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
     db = get_db()
-    app = await db.partner_applications.find_one({"application_id": app_id}, {"_id": 0})
-    if not app:
+    _app = await PartnerApplicationsRepository(pg).get_application(app_id)
+    if not _app:
         raise HTTPException(status_code=404, detail="Application not found")
-    await db.partner_applications.update_one(
-        {"application_id": app_id},
-        {"$set": {"status": "rejected", "reviewed_at": datetime.now(timezone.utc), "reviewed_by": current_user.user_id,
-                  "notes": data.reason}},
-    )
+    app = _app.model_dump()
+    await PartnerApplicationsRepository(pg).review(
+        app_id, status="rejected", reviewed_by=current_user.user_id, at=datetime.now(timezone.utc),
+        notes=data.reason, set_notes=True)
     try:
         from services.email_service import send_partner_rejection_email
         await send_partner_rejection_email(app["email"], app["contact_name"], data.reason)
@@ -604,27 +605,27 @@ async def get_stats(current_user=Depends(get_current_user), pg: AsyncSession = D
     if not has_perm(current_user, "users.view"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
     db = get_db()
-    total_accounts = await db.accounts.count_documents({})
-    total_deals = await db.deals.count_documents({})
+    total_accounts = await AccountsRepository(pg).count_accounts()
+    total_deals = await DealsRepository(pg).count_deals()
     total_users = await UserRepository(pg).count_users()
-    pending_apps = await db.partner_applications.count_documents({"status": "pending"})
+    pending_apps = await PartnerApplicationsRepository(pg).count_by_status("pending")
 
-    comms = await db.commissions.find({},
-                                      {"_id": 0, "amount_owed": 1, "amount_paid": 1, "potential_amount": 1}).to_list(
-        1000)
+    comms = await CommissionsRepository(pg).list_commissions(limit=1000, newest_first=False)
     invs = await db.invoices.find({}, {"_id": 0, "total_amount": 1, "status": 1}).to_list(1000)
 
-    stage_agg = await db.deals.aggregate([{"$group": {"_id": "$stage", "count": {"$sum": 1}}}]).to_list(20)
-    recent_deals = await db.deals.find({}, {"_id": 0, "deal_id": 1, "name": 1, "stage": 1, "amount": 1,
-                                            "account_name": 1}).sort("created_at", -1).to_list(5)
+    stage_agg = (await DealsRepository(pg).count_deals_by_stage())[:20]
+    recent_deals = [
+        {"deal_id": d.deal_id, "name": d.name, "stage": d.stage, "amount": d.amount, "account_name": d.account_name}
+        for d in await DealsRepository(pg).list_recent_deals(5)
+    ]
 
     return {
         "total_accounts": total_accounts,
         "total_deals": total_deals,
         "total_users": total_users,
         "pending_partner_applications": pending_apps,
-        "total_commissions_owed": sum(c.get("amount_owed", 0) for c in comms),
-        "total_commissions_paid": sum(c.get("amount_paid", 0) for c in comms),
+        "total_commissions_owed": sum(c.amount_owed or 0 for c in comms),
+        "total_commissions_paid": sum(c.amount_paid or 0 for c in comms),
         "total_invoiced": sum(i.get("total_amount", 0) for i in invs),
         "total_paid_invoices": sum(i.get("total_amount", 0) for i in invs if i.get("status") == "paid"),
         "deals_by_stage": {s["_id"]: s["count"] for s in stage_agg},
@@ -635,11 +636,11 @@ async def get_stats(current_user=Depends(get_current_user), pg: AsyncSession = D
 # ---- SEED DATA ----
 
 @router.post("/seed")
-async def seed_data(current_user=Depends(get_current_user)):
+async def seed_data(current_user=Depends(get_current_user), pg: AsyncSession = Depends(get_session)):
     if not has_perm(current_user, "users.view"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
     db = get_db()
-    if await db.accounts.count_documents({}) > 2:
+    if await AccountsRepository(pg).count_accounts() > 2:
         return {"message": "Data already seeded"}
 
     accounts = [
@@ -653,7 +654,7 @@ async def seed_data(current_user=Depends(get_current_user)):
          "email": "it@metrohealthcare.com", "industry": "Healthcare", "assigned_sales_rep_id": current_user.user_id,
          "zoho_account_id": None, "qbo_customer_id": None, "created_at": datetime.now(timezone.utc)},
     ]
-    await db.accounts.insert_many(accounts)
+    await AccountsRepository(pg).create_accounts(accounts)
 
     deals = [
         {"deal_id": "deal_demo001", "name": "TechCorp - Network Infra", "account_id": "acc_demo001",
@@ -677,9 +678,9 @@ async def seed_data(current_user=Depends(get_current_user)):
          "assigned_sales_rep_id": None, "assigned_agent_id": None, "zoho_deal_id": None,
          "created_at": datetime.now(timezone.utc)},
     ]
-    await db.deals.insert_many(deals)
+    await DealsRepository(pg).create_deals(deals)
 
-    await db.commissions.insert_many([
+    await CommissionsRepository(pg).create_commissions([
         {"commission_id": "comm_demo001", "deal_id": "deal_demo002", "deal_name": "Green Energy - Monitoring",
          "user_id": current_user.user_id, "user_name": current_user.name, "commission_type": "sales_rep",
          "amount_owed": 2800, "amount_paid": 2800, "potential_amount": 2800, "commission_rate": 10, "status": "paid",

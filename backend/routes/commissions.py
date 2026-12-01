@@ -14,8 +14,13 @@ from typing import List, Optional, Literal
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from auth_helper import get_current_user, has_perm, get_commission_filter
-from database import get_db
+from auth_helper import get_current_user, has_perm, get_commission_scope
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from db.session import get_session
+from repositories.commissions import CommissionsRepository, CommissionTemplatesRepository
+from repositories.deals import DealsRepository
+from services.api_time import api_doc
 from services.event_bus import emit_event
 from services.field_registry import register_fields, register_module_events, register_module_config
 from services.response_filter import filter_response_fields
@@ -168,16 +173,15 @@ def calculate_commission_plan(revenue: float, cost_type: str, cost_value: float,
     }
 
 
-# ============ COMMISSION PLANS ============
+# ============ COMMISSION PLANS (Phase 3a: Postgres, D3/D25) ============
 
 @router.post("/plans")
-async def create_commission_plan(data: CommissionPlanCreate, current_user=Depends(get_current_user)):
+async def create_commission_plan(data: CommissionPlanCreate, current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     """Create a new commission plan for a deal"""
     if not has_perm(current_user, "commissions.create"):
         raise HTTPException(status_code=403, detail="Permission denied")
-    
-    db = get_db()
-    
+
     # Calculate commissions
     calculated = calculate_commission_plan(
         data.revenue,
@@ -185,8 +189,8 @@ async def create_commission_plan(data: CommissionPlanCreate, current_user=Depend
         data.cost_value,
         [t.model_dump() for t in data.tiers]
     )
-    
-    # Create commission plan
+
+    # Create commission plan (kind = 'plan': it carries tiers, D25)
     commission_id = f"comm_{uuid4().hex[:12]}"
     commission_doc = {
         "commission_id": commission_id,
@@ -202,61 +206,56 @@ async def create_commission_plan(data: CommissionPlanCreate, current_user=Depend
         "created_at": datetime.now(timezone.utc),
         "updated_at": datetime.now(timezone.utc),
     }
-    
-    await db.commissions.insert_one(commission_doc)
-    commission_doc.pop("_id", None)
-    await emit_event("commissions", "commission.created", record=commission_doc, user_id=current_user.user_id, user_email=current_user.email)
+
+    # Plan insert + deal link in the same request transaction (§A6.2)
+    plan = await CommissionsRepository(pg).create_commission(commission_doc)
+    await emit_event("commissions", "commission.created", record=plan.model_dump(), user_id=current_user.user_id, user_email=current_user.email)
 
     # Update deal with commission_id
-    await db.deals.update_one(
-        {"deal_id": data.deal_id},
-        {"$set": {"commission_id": commission_id, "commission_plan_id": commission_id}}
-    )
-    
+    await DealsRepository(pg).link_commission_plan(data.deal_id, commission_id)
+
     return {"commission_id": commission_id, "totals": calculated["totals"]}
 
 
 @router.get("/plans")
-async def get_commission_plans(current_user=Depends(get_current_user)):
+async def get_commission_plans(current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     """Get all commission plans"""
     if not has_perm(current_user, "commissions.view.all") and not has_perm(current_user, "commissions.view.own"):
         raise HTTPException(status_code=403, detail="Permission denied")
 
-    db = get_db()
-    # Apply RBAC filter so .view.own users only see their own commissions
-    filt = get_commission_filter(current_user)
-    plans = await db.commissions.find(filt, {"_id": 0}).sort("created_at", -1).to_list(1000)
-    plans = filter_response_fields(plans, current_user, "commissions")
+    # RBAC scope so .view.own users only see their own commissions (D28).
+    # Undiscriminated, as before: every commission kind, newest first, cap 1000.
+    plans = await CommissionsRepository(pg).list_commissions(
+        get_commission_scope(current_user), limit=1000, newest_first=True)
+    plans = filter_response_fields([api_doc(p) for p in plans], current_user, "commissions")
     return {"items": plans}
 
 
 @router.get("/plans/{commission_id}")
-async def get_commission_plan(commission_id: str, current_user=Depends(get_current_user)):
+async def get_commission_plan(commission_id: str, current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     """Get a specific commission plan"""
     if not has_perm(current_user, "commissions.view.all") and not has_perm(current_user, "commissions.view.own"):
         raise HTTPException(status_code=403, detail="Permission denied")
 
-    db = get_db()
-    # Apply RBAC filter so .view.own users can only see their own plans
-    rbac_filter = get_commission_filter(current_user)
-    query = {"commission_id": commission_id, **rbac_filter}
-    plan = await db.commissions.find_one(query, {"_id": 0})
+    # RBAC scope so .view.own users can only see their own plans
+    plan = await CommissionsRepository(pg).get_commission(commission_id, scope=get_commission_scope(current_user))
     if not plan:
         raise HTTPException(status_code=404, detail="Commission plan not found")
 
-    return plan
+    return api_doc(plan)
 
 
 # ============ COMMISSION TEMPLATES ============
 
 @router.post("/templates")
-async def create_commission_template(data: CommissionTemplateCreate, current_user=Depends(get_current_user)):
+async def create_commission_template(data: CommissionTemplateCreate, current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     """Create a default commission template"""
     if not has_perm(current_user, "commissions.template.create"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    
-    db = get_db()
-    
+
     template_id = f"tpl_{uuid4().hex[:12]}"
     template_doc = {
         "template_id": template_id,
@@ -274,64 +273,49 @@ async def create_commission_template(data: CommissionTemplateCreate, current_use
         "created_at": datetime.now(timezone.utc),
         "updated_at": datetime.now(timezone.utc),
     }
-    
-    await db.commission_templates.insert_one(template_doc)
+
+    await CommissionTemplatesRepository(pg).create_template(template_doc)
     return {"template_id": template_id}
 
 
 @router.get("/templates")
-async def get_commission_templates(current_user=Depends(get_current_user)):
+async def get_commission_templates(current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     """Get all commission templates"""
     if not has_perm(current_user, "commissions.template.view"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    db = get_db()
-    templates = await db.commission_templates.find(
-        {"is_active": True}, 
-        {"_id": 0}
-    ).sort("name", 1).to_list(100)
-    return {"items": templates}
+    templates = await CommissionTemplatesRepository(pg).list_active_templates()
+    return {"items": [api_doc(t) for t in templates][:100]}
 
 
 @router.put("/templates/{template_id}")
 async def update_commission_template(
-    template_id: str, 
-    data: CommissionTemplateCreate, 
-    current_user=Depends(get_current_user)
+    template_id: str,
+    data: CommissionTemplateCreate,
+    current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session),
 ):
     """Update a commission template"""
     if not has_perm(current_user, "commissions.template.edit"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    
-    db = get_db()
-    
+
     update_data = data.model_dump()
     update_data["updated_at"] = datetime.now(timezone.utc)
-    
-    result = await db.commission_templates.update_one(
-        {"template_id": template_id},
-        {"$set": update_data}
-    )
-    
-    if result.matched_count == 0:
+
+    if not await CommissionTemplatesRepository(pg).update_template(template_id, update_data):
         raise HTTPException(status_code=404, detail="Template not found")
-    
+
     return {"message": "Template updated"}
 
 
 @router.delete("/templates/{template_id}")
-async def delete_commission_template(template_id: str, current_user=Depends(get_current_user)):
+async def delete_commission_template(template_id: str, current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session)):
     """Soft delete a commission template"""
     if not has_perm(current_user, "commissions.template.delete"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-    
-    db = get_db()
-    
-    result = await db.commission_templates.update_one(
-        {"template_id": template_id},
-        {"$set": {"is_active": False, "updated_at": datetime.now(timezone.utc)}}
-    )
-    
-    if result.matched_count == 0:
+
+    if not await CommissionTemplatesRepository(pg).set_active(template_id, False, at=datetime.now(timezone.utc)):
         raise HTTPException(status_code=404, detail="Template not found")
-    
+
     return {"message": "Template deleted"}

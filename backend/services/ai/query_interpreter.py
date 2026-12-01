@@ -2,7 +2,9 @@
 
 Two responsibilities:
 1. Send user message to LLM to extract structured query filters + confirmation message
-2. Convert those structured filters into MongoDB query dicts (with RBAC)
+2. Convert those structured filters into MongoDB query dicts (with RBAC), or, for
+   the Postgres tables (deals, opportunities, commissions; Phase 3a D28), into a
+   RowScope + AiQuery pair for the owning repository
 """
 
 import json
@@ -11,10 +13,11 @@ import re
 from datetime import datetime, timezone
 
 from services.ai.llm import call_llm
+from repositories.ai_query import AiQuery
 from services.ai.rbac import (
-    deal_filter, zoho_deal_filter,
-    commission_filter, zoho_commission_filter,
-    opportunity_filter,
+    deal_scope, zoho_deal_filter,
+    commission_scope, zoho_commission_filter,
+    opportunity_scope,
     combine_filters,
     project_filter, task_filter, sprint_filter,
     wave_filter, thread_filter, blocker_filter, standup_filter,
@@ -140,8 +143,29 @@ def _amount_range_conditions(amt_min, amt_max, fields: list) -> list:
     return [{"$or": ors}]
 
 
+def _local_query(query: dict, *, name_fields: list, date_field: str, amount_fields: list,
+                 in_filters: tuple = ()) -> AiQuery:
+    """The Postgres-side (Phase 3a, D28) half of a builder: the same natural-language
+    filters as the Mongo conditions above, as data the owning repository turns into SQL."""
+    return AiQuery(
+        name_terms=tuple(n for n in (query.get("name_searches") or []) if isinstance(n, str)),
+        name_fields=tuple(name_fields),
+        date_field=date_field,
+        date_start=query.get("date_start"),
+        date_end=query.get("date_end"),
+        amount_fields=tuple(amount_fields),
+        amount_min=query.get("amount_min"),
+        amount_max=query.get("amount_max"),
+        in_filters=in_filters,
+    )
+
+
 def build_commission_filters(query: dict, user) -> tuple:
-    """Return (local_filter, zoho_filter, limit) for commission queries."""
+    """Return (local_scope, local_query, zoho_filter, limit) for commission queries.
+
+    ``commissions`` is on Postgres (Phase 3a): local_scope/local_query go to
+    ``CommissionsRepository``. ``zoho_commissions`` stays a Mongo filter dict (Phase 10).
+    """
     names = query.get("name_searches", [])
     date_start = query.get("date_start")
     date_end = query.get("date_end")
@@ -150,15 +174,13 @@ def build_commission_filters(query: dict, user) -> tuple:
     amt_max = query.get("amount_max")
     limit = query.get("limit", 200)
 
-    # Local conditions
-    local_conds = (
-        _name_regex_conditions(names, ["deal_name", "user_name"])
-        + _date_range_condition(date_start, date_end, "created_at")
-        + _amount_range_conditions(amt_min, amt_max, ["amount_owed", "amount_paid"])
-    )
+    # Local (Postgres) query
     local_statuses = [s for s in statuses if s.lower() in ("pending", "approved", "paid", "rejected")]
-    if local_statuses:
-        local_conds.append({"status": {"$in": [s.lower() for s in local_statuses]}})
+    local_query = _local_query(
+        query, name_fields=["deal_name", "user_name"], date_field="created_at",
+        amount_fields=["amount_owed", "amount_paid"],
+        in_filters=((("status", tuple(s.lower() for s in local_statuses)),) if local_statuses else ()),
+    )
 
     # Zoho conditions
     zoho_conds = (
@@ -176,13 +198,16 @@ def build_commission_filters(query: dict, user) -> tuple:
             {"agent_commission_status": {"$in": zoho_statuses}},
         ]})
 
-    local_filter = combine_filters(commission_filter(user), *local_conds)
     zoho_filter = combine_filters(zoho_commission_filter(user), *zoho_conds)
-    return local_filter, zoho_filter, limit
+    return commission_scope(user), local_query, zoho_filter, limit
 
 
 def build_deal_filters(query: dict, user) -> tuple:
-    """Return (local_filter, zoho_filter, limit) for deal queries."""
+    """Return (local_scope, local_query, zoho_filter, limit) for deal queries.
+
+    ``deals`` is on Postgres (Phase 3a): local_scope/local_query go to
+    ``DealsRepository``. ``zoho_deals`` stays a Mongo filter dict (Phase 10).
+    """
     names = query.get("name_searches", [])
     date_start = query.get("date_start")
     date_end = query.get("date_end")
@@ -191,16 +216,12 @@ def build_deal_filters(query: dict, user) -> tuple:
     amt_max = query.get("amount_max")
     limit = query.get("limit", 200)
 
-    local_conds = (
-        _name_regex_conditions(names, [
-            "name", "account_name", "deal_owner_name",
-            "assigned_sales_rep_name", "description",
-        ])
-        + _date_range_condition(date_start, date_end, "close_date")
-        + _amount_range_conditions(amt_min, amt_max, ["amount"])
+    local_query = _local_query(
+        query,
+        name_fields=["name", "account_name", "deal_owner_name", "assigned_sales_rep_name", "description"],
+        date_field="close_date", amount_fields=["amount"],
+        in_filters=((("stage", tuple(stages)),) if stages else ()),
     )
-    if stages:
-        local_conds.append({"stage": {"$in": stages}})
 
     zoho_conds = (
         _name_regex_conditions(names, [
@@ -212,34 +233,24 @@ def build_deal_filters(query: dict, user) -> tuple:
     if stages:
         zoho_conds.append({"stage": {"$in": stages}})
 
-    local_filter = combine_filters(deal_filter(user), *local_conds)
     zoho_filter = combine_filters(zoho_deal_filter(user), *zoho_conds)
-    return local_filter, zoho_filter, limit
+    return deal_scope(user), local_query, zoho_filter, limit
 
 
 def build_opportunity_filters(query: dict, user) -> tuple:
-    """Return (opp_filter, limit) for opportunity queries."""
-    names = query.get("name_searches", [])
-    date_start = query.get("date_start")
-    date_end = query.get("date_end")
+    """Return (opp_scope, opp_query, limit) for opportunity queries
+    (``opportunities`` is on Postgres, Phase 3a: both go to ``OpportunitiesRepository``)."""
     stages = query.get("stages", [])
-    amt_min = query.get("amount_min")
-    amt_max = query.get("amount_max")
     limit = query.get("limit", 200)
 
-    conds = (
-        _name_regex_conditions(names, [
-            "name", "account_name", "opportunity_owner_name",
-            "agent_of_record_name", "contact_name", "description",
-        ])
-        + _date_range_condition(date_start, date_end, "created_at")
-        + _amount_range_conditions(amt_min, amt_max, ["amount"])
+    opp_query = _local_query(
+        query,
+        name_fields=["name", "account_name", "opportunity_owner_name",
+                     "agent_of_record_name", "contact_name", "description"],
+        date_field="created_at", amount_fields=["amount"],
+        in_filters=((("stage", tuple(stages)),) if stages else ()),
     )
-    if stages:
-        conds.append({"stage": {"$in": stages}})
-
-    opp_filter = combine_filters(opportunity_filter(user), *conds)
-    return opp_filter, limit
+    return opportunity_scope(user), opp_query, limit
 
 
 # ──────────────────────────────────────────────
@@ -392,7 +403,7 @@ def build_pmo_filters(query: dict, user) -> dict:
     # NOTE: project entity's collection is `projects` (not `pm_projects`)
     # per the canonical mapping file `.ingestion/mappings/projects.json`.
     # All other entities are pm_* prefixed.
-    return {
+    filters = {
         "projects": combine_filters(project_filter(user), *project_conds),
         "pm_tasks": combine_filters(task_filter(user), *task_conds),
         "pm_sprints": combine_filters(sprint_filter(user), *sprint_conds),
@@ -401,3 +412,9 @@ def build_pmo_filters(query: dict, user) -> dict:
         "pm_blocker_tickets": combine_filters(blocker_filter(user), *blocker_conds),
         "pm_standups": combine_filters(standup_filter(user), *standup_conds),
     }
+    # D28: a Mongo filter for a collection that has moved to Postgres would match
+    # nothing. Fail loudly instead, with the workflow guard's check.
+    from services.workflow_executor import refuse_migrated_collection
+    for collection in filters:
+        refuse_migrated_collection(collection, context="AI query (build_pmo_filters)")
+    return filters

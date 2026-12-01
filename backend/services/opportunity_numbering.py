@@ -5,31 +5,27 @@ Format: OPP-YYYY-NNNNNN
   - YYYY  = 4-digit UTC year of creation
   - NNNNNN = zero-padded sequential counter, resets each year
 
-Counters live in db.opportunity_counters, one document per year:
-    {"_id": <int year>, "seq": <int>}
+Phase 3a (D4): the counter lives in the Postgres ``opportunity_counters`` table,
+one row per year (``year`` PK, ``seq``). Allocation is ONE statement,
+``INSERT … ON CONFLICT (year) DO UPDATE SET seq = seq + 1 RETURNING seq``
+(``OpportunitiesRepository.allocate_tracking_number``). The row lock serialises
+concurrent allocators, so numbers never collide, and a new year starts at 1.
+The allocation runs in the caller's transaction, so a failed opportunity insert
+rolls its number back. That is a gap-free improvement over the Mongo ``$inc``,
+which burned the number.
 
-findOneAndUpdate + $inc + upsert=True makes allocation atomic — concurrent
-opportunity creations each get a distinct seq even under contention. The
-returned tracking_number is formatted for display and carries no other
+The returned tracking_number is formatted for display and carries no other
 meaning (the director uses it to key Telarus deal-reg verifications).
 """
 from datetime import datetime, timezone
+from typing import Optional
 
-from pymongo import ReturnDocument
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from database import get_db
+from repositories.opportunities import OpportunitiesRepository
 
 
-async def generate_opportunity_tracking_number() -> str:
-    """Atomically allocate the next tracking number for the current UTC year."""
-    db = get_db()
-    year = datetime.now(timezone.utc).year
-    # Motor exposes find_one_and_update; $inc on a missing field initializes to 1.
-    # upsert=True + ReturnDocument.AFTER guarantees a non-None doc.
-    doc = await db.opportunity_counters.find_one_and_update(
-        {"_id": year},
-        {"$inc": {"seq": 1}},
-        upsert=True,
-        return_document=ReturnDocument.AFTER,
-    )
-    return f"OPP-{year}-{doc['seq']:06d}"
+async def generate_opportunity_tracking_number(pg: AsyncSession, *, now: Optional[datetime] = None) -> str:
+    """Allocate the next tracking number for the current (or given) UTC year."""
+    year = (now or datetime.now(timezone.utc)).year
+    return await OpportunitiesRepository(pg).allocate_tracking_number(year=year)

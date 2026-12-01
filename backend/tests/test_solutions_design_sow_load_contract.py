@@ -28,6 +28,8 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import HTTPException
 
+from conftest import call_route, seed_opportunities_from_fake
+
 os.environ.setdefault(
     "JWT_SECRET", "test-secret-for-unit-tests-only-not-for-production"
 )
@@ -77,50 +79,64 @@ def _make_db_with_opportunity(*, lines_of_business: list[str] | None, sow: dict 
     return db
 
 
+# ---------------------------------------------------------------------------
+# HTTP seam (Phase 3a step 5, D42). Opportunities live in Postgres, reached
+# through the get_session override; opportunity_sows stays on the fake db,
+# injected through the get_db override.
+# ---------------------------------------------------------------------------
+
+
+def _path(template, **params):
+    return template.format(**params)
+
+
+async def _api(make_client, db, user, method, path, *, body=None, params=None):
+    from database import get_db
+    from routes.solutions_design import router
+
+    return await call_route(make_client, [(router, "/api/sales-ops")], user, method, path,
+                            body=body, params=params, overrides={get_db: lambda: db})
+
+
+async def _seed_pg(pg_session, db):
+    await seed_opportunities_from_fake(pg_session, db)
+
+
+
 @pytest.mark.asyncio
-async def test_get_sow_returns_404_when_opportunity_missing():
+async def test_get_sow_returns_404_when_opportunity_missing(pg_session, pg_app_client):
     """A missing opportunity must surface as 404 + JSON detail string.
 
     The frontend's loadError uses this exact field to tell the user
     why the click could not open a SOW.
     """
-    from routes.solutions_design import get_opportunity_sow_by_lob
 
     db = _make_db_with_opportunity(lines_of_business=None, sow=None)
+    await _seed_pg(pg_session, db)
     user = _make_user(can_view=True)
 
     with pytest.raises(HTTPException) as exc_info:
-        await get_opportunity_sow_by_lob(
-            opportunity_id=_OPP_ID,
-            lob=_LOB_PRESENT,
-            db=db,
-            current_user=user,
-        )
+        await _api(pg_app_client, db, user, "GET", _path("/api/sales-ops/opportunities/{opportunity_id}/sow", opportunity_id=_OPP_ID), params={"lob": _LOB_PRESENT})
     assert exc_info.value.status_code == 404
     assert "not found" in exc_info.value.detail.lower()
 
 
 @pytest.mark.asyncio
-async def test_get_sow_returns_400_when_lob_not_on_opportunity():
+async def test_get_sow_returns_400_when_lob_not_on_opportunity(pg_session, pg_app_client):
     """If the SOW row exists in the kanban but its line_of_business has
     been pruned off the parent opportunity, the modal-open click used
     to fail silently. The route must return 400 with a JSON detail that
     names the offending LOB so the frontend can render the reason."""
-    from routes.solutions_design import get_opportunity_sow_by_lob
 
     db = _make_db_with_opportunity(
         lines_of_business=[_LOB_PRESENT],
         sow=None,
     )
+    await _seed_pg(pg_session, db)
     user = _make_user(can_view=True)
 
     with pytest.raises(HTTPException) as exc_info:
-        await get_opportunity_sow_by_lob(
-            opportunity_id=_OPP_ID,
-            lob=_LOB_ABSENT,
-            db=db,
-            current_user=user,
-        )
+        await _api(pg_app_client, db, user, "GET", _path("/api/sales-ops/opportunities/{opportunity_id}/sow", opportunity_id=_OPP_ID), params={"lob": _LOB_ABSENT})
     assert exc_info.value.status_code == 400
     # The detail must name the LOB so the user knows which field to fix.
     assert _LOB_ABSENT in exc_info.value.detail
@@ -150,25 +166,20 @@ async def test_get_sow_returns_403_without_view_permission():
 
 
 @pytest.mark.asyncio
-async def test_get_sow_returns_stub_when_no_row_exists_for_lob():
+async def test_get_sow_returns_stub_when_no_row_exists_for_lob(pg_session, pg_app_client):
     """When the opportunity carries the LOB but no SOW row exists yet,
     the route returns a stub SOW. The frontend renders that stub as the
     starting point for editing. Lock the shape so a missing key never
     silently re-introduces the no-op."""
-    from routes.solutions_design import get_opportunity_sow_by_lob
 
     db = _make_db_with_opportunity(
         lines_of_business=[_LOB_PRESENT],
         sow=None,
     )
+    await _seed_pg(pg_session, db)
     user = _make_user(can_view=True)
 
-    result = await get_opportunity_sow_by_lob(
-        opportunity_id=_OPP_ID,
-        lob=_LOB_PRESENT,
-        db=db,
-        current_user=user,
-    )
+    result = await _api(pg_app_client, db, user, "GET", _path("/api/sales-ops/opportunities/{opportunity_id}/sow", opportunity_id=_OPP_ID), params={"lob": _LOB_PRESENT})
 
     for key in (
         "sow_id",
@@ -186,11 +197,10 @@ async def test_get_sow_returns_stub_when_no_row_exists_for_lob():
 
 
 @pytest.mark.asyncio
-async def test_get_sow_returns_existing_row_when_present():
+async def test_get_sow_returns_existing_row_when_present(pg_session, pg_app_client):
     """When the SOW row already exists, the route returns it verbatim
     so the frontend can render the saved state. The contract here is
     that the response is the SOW dict itself (not wrapped)."""
-    from routes.solutions_design import get_opportunity_sow_by_lob
 
     existing = {
         "sow_id": "sow_synth_existing_001",
@@ -204,12 +214,8 @@ async def test_get_sow_returns_existing_row_when_present():
         lines_of_business=[_LOB_PRESENT],
         sow=existing,
     )
+    await _seed_pg(pg_session, db)
     user = _make_user(can_view=True)
 
-    result = await get_opportunity_sow_by_lob(
-        opportunity_id=_OPP_ID,
-        lob=_LOB_PRESENT,
-        db=db,
-        current_user=user,
-    )
+    result = await _api(pg_app_client, db, user, "GET", _path("/api/sales-ops/opportunities/{opportunity_id}/sow", opportunity_id=_OPP_ID), params={"lob": _LOB_PRESENT})
     assert result == existing

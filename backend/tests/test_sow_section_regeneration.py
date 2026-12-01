@@ -39,6 +39,7 @@ os.environ.setdefault(
 from fastapi import HTTPException  # noqa: E402
 
 from models import SOWSectionRegenerateRequest  # noqa: E402
+from conftest import call_route, seed_opportunities_from_fake  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -225,6 +226,30 @@ def _build_db(sows, opportunities=None):
     )
 
 
+# ---------------------------------------------------------------------------
+# HTTP seam (Phase 3a step 5, D42). Opportunities live in Postgres, reached
+# through the get_session override; opportunity_sows stays on the fake db,
+# injected through the get_db override.
+# ---------------------------------------------------------------------------
+
+
+def _path(template, **params):
+    return template.format(**params)
+
+
+async def _api(make_client, db, user, method, path, *, body=None, params=None):
+    from database import get_db
+    from routes.solutions_design import router
+
+    return await call_route(make_client, [(router, "/api/sales-ops")], user, method, path,
+                            body=body, params=params, overrides={get_db: lambda: db})
+
+
+async def _seed_pg(pg_session, db):
+    await seed_opportunities_from_fake(pg_session, db)
+
+
+
 def _patch_audit(monkeypatch):
     captured: list[dict] = []
 
@@ -329,22 +354,15 @@ async def test_route_rejects_field_services_sow():
 
 
 @pytest.mark.asyncio
-async def test_preview_mode_does_not_write_or_audit(monkeypatch):
-    from routes.solutions_design import regenerate_sow_section
+async def test_preview_mode_does_not_write_or_audit(pg_session, pg_app_client, monkeypatch):
 
     captured = _patch_audit(monkeypatch)
     sow = _synth_sow()
     db = _build_db([sow], [_synth_opportunity()])
+    await _seed_pg(pg_session, db)
     user = _user(["sales_ops.solutions_design.edit"])
 
-    result = await regenerate_sow_section(
-        opportunity_id="opp_synth",
-        sow_id="sow_synth",
-        section_kind="executive_summary",
-        body=SOWSectionRegenerateRequest(mode="preview"),
-        db=db,
-        current_user=user,
-    )
+    result = await _api(pg_app_client, db, user, "POST", _path("/api/sales-ops/opportunities/{opportunity_id}/sows/{sow_id}/sections/{section_kind}/regenerate", opportunity_id="opp_synth", sow_id="sow_synth", section_kind="executive_summary"), body=SOWSectionRegenerateRequest(mode="preview"))
     assert result["applied"] is False
     assert result["revision_version"] is None
     assert result["kind"] == "executive_summary"
@@ -359,8 +377,7 @@ async def test_preview_mode_does_not_write_or_audit(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_replace_mode_writes_and_preserves_other_sections(monkeypatch):
-    from routes.solutions_design import regenerate_sow_section
+async def test_replace_mode_writes_and_preserves_other_sections(pg_session, pg_app_client, monkeypatch):
 
     captured = _patch_audit(monkeypatch)
     sow = _synth_sow()
@@ -370,16 +387,10 @@ async def test_replace_mode_writes_and_preserves_other_sections(monkeypatch):
         {"kind": "risk_assessment", "content": "Existing risk", "removable": True, "order": 0},
     ]
     db = _build_db([sow], [_synth_opportunity()])
+    await _seed_pg(pg_session, db)
     user = _user(["sales_ops.solutions_design.edit"])
 
-    result = await regenerate_sow_section(
-        opportunity_id="opp_synth",
-        sow_id="sow_synth",
-        section_kind="executive_summary",
-        body=SOWSectionRegenerateRequest(mode="replace", user_instruction="shorter"),
-        db=db,
-        current_user=user,
-    )
+    result = await _api(pg_app_client, db, user, "POST", _path("/api/sales-ops/opportunities/{opportunity_id}/sows/{sow_id}/sections/{section_kind}/regenerate", opportunity_id="opp_synth", sow_id="sow_synth", section_kind="executive_summary"), body=SOWSectionRegenerateRequest(mode="replace", user_instruction="shorter"))
     assert result["applied"] is True
     assert result["revision_version"] == 5
     # Verify the stored prose_sections still contains both other entries
@@ -405,26 +416,19 @@ async def test_replace_mode_writes_and_preserves_other_sections(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_replace_mode_appends_when_section_not_yet_present(monkeypatch):
+async def test_replace_mode_appends_when_section_not_yet_present(pg_session, pg_app_client, monkeypatch):
     """Optional sections that have not been edited yet have no entry
     in prose_sections. Regenerating one should append a new entry
     with sensible defaults (removable=True, order=None)."""
-    from routes.solutions_design import regenerate_sow_section
 
     _patch_audit(monkeypatch)
     sow = _synth_sow()
     sow["prose_sections"] = []  # nothing yet
     db = _build_db([sow], [_synth_opportunity()])
+    await _seed_pg(pg_session, db)
     user = _user(["sales_ops.solutions_design.edit"])
 
-    result = await regenerate_sow_section(
-        opportunity_id="opp_synth",
-        sow_id="sow_synth",
-        section_kind="conclusion",
-        body=SOWSectionRegenerateRequest(mode="replace"),
-        db=db,
-        current_user=user,
-    )
+    result = await _api(pg_app_client, db, user, "POST", _path("/api/sales-ops/opportunities/{opportunity_id}/sows/{sow_id}/sections/{section_kind}/regenerate", opportunity_id="opp_synth", sow_id="sow_synth", section_kind="conclusion"), body=SOWSectionRegenerateRequest(mode="replace"))
     assert result["applied"] is True
     updated = db.opportunity_sows._docs[0]
     sections = {s["kind"]: s for s in updated["prose_sections"]}
@@ -434,22 +438,15 @@ async def test_replace_mode_appends_when_section_not_yet_present(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_replace_mode_records_citations_on_section(monkeypatch):
-    from routes.solutions_design import regenerate_sow_section
+async def test_replace_mode_records_citations_on_section(pg_session, pg_app_client, monkeypatch):
 
     _patch_audit(monkeypatch)
     sow = _synth_sow()
     db = _build_db([sow], [_synth_opportunity()])
+    await _seed_pg(pg_session, db)
     user = _user(["sales_ops.solutions_design.edit"])
 
-    await regenerate_sow_section(
-        opportunity_id="opp_synth",
-        sow_id="sow_synth",
-        section_kind="scope_of_work",
-        body=SOWSectionRegenerateRequest(mode="replace"),
-        db=db,
-        current_user=user,
-    )
+    await _api(pg_app_client, db, user, "POST", _path("/api/sales-ops/opportunities/{opportunity_id}/sows/{sow_id}/sections/{section_kind}/regenerate", opportunity_id="opp_synth", sow_id="sow_synth", section_kind="scope_of_work"), body=SOWSectionRegenerateRequest(mode="replace"))
     updated = db.opportunity_sows._docs[0]
     sow_section = next(s for s in updated["prose_sections"] if s["kind"] == "scope_of_work")
     assert sow_section.get("source_citations") == ["milestones"]

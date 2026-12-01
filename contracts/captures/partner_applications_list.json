@@ -1,0 +1,48 @@
+{
+  "domain": "postgres (3a)",
+  "name": "partner_applications_list",
+  "request": {
+    "auth": true,
+    "method": "GET",
+    "path": "/api/admin/partner-applications"
+  },
+  "sample": [
+    {
+      "application_id": "app_a84305b064d3",
+      "applied_at": "2026-12-01T15:21:30.729451+00:00",
+      "business_description": "Synthetic application for contract capture (D48).",
+      "company_name": "D48 Capture Partners",
+      "contact_name": "Dee Fortyeight",
+      "email": "<redacted:str>",
+      "notes": null,
+      "phone": "555-0148",
+      "reviewed_at": null,
+      "reviewed_by": null,
+      "services_interested": [
+        "field_services"
+      ],
+      "status": "pending",
+      "website": "https://aegisaxiom-capture.com"
+    }
+  ],
+  "shape": [
+    {
+      "application_id": "str",
+      "applied_at": "str",
+      "business_description": "str",
+      "company_name": "str",
+      "contact_name": "str",
+      "email": "str",
+      "notes": "null",
+      "phone": "str",
+      "reviewed_at": "null",
+      "reviewed_by": "null",
+      "services_interested": [
+        "str"
+      ],
+      "status": "str",
+      "website": "str"
+    }
+  ],
+  "status": 200
+}

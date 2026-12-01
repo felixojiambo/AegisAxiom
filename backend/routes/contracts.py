@@ -10,7 +10,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
 from db.session import get_session
+from repositories.accounts import AccountsRepository
+from repositories.deals import DealsRepository
 from repositories.users import UserRepository
+from services.api_time import api_doc
 from auth_helper import get_current_user, get_contract_filter, has_perm, verify_ownership
 from middleware.ai_authz import require_ai_permission
 from services.audit_service import log_action
@@ -140,7 +143,8 @@ async def get_contracts(
     "/contracts",
     dependencies=[Depends(require_ai_permission("contracts.create"))],
 )
-async def create_contract(data: dict, current_user=Depends(get_current_user)):
+async def create_contract(data: dict, current_user=Depends(get_current_user),
+                          pg: AsyncSession = Depends(get_session)):
     if not has_perm(current_user, "contracts.create"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
     db = get_db()
@@ -157,7 +161,7 @@ async def create_contract(data: dict, current_user=Depends(get_current_user)):
     if contract_type not in valid_types:
         raise HTTPException(status_code=400, detail=f"Invalid contract type. Must be one of: {', '.join(valid_types)}")
 
-    account = await db.accounts.find_one({"account_id": data.get("account_id")}, {"_id": 0, "name": 1})
+    account = await AccountsRepository(pg).get_account(data["account_id"]) if data.get("account_id") else None
     contract_id = f"contract_{uuid.uuid4().hex[:12]}"
 
     # Process products BEFORE creating doc (for Wholesale MRR)
@@ -178,7 +182,7 @@ async def create_contract(data: dict, current_user=Depends(get_current_user)):
         "contract_id": contract_id,
         "name": data.get("name", ""),
         "account_id": data.get("account_id", ""),
-        "account_name": account["name"] if account else data.get("account_name"),
+        "account_name": account.name if account else data.get("account_name"),
         "contract_type": contract_type,
         "service_category": data.get("service_category", ""),  # field_services, professional_services, wholesale_mrr
         "status": "active",
@@ -415,11 +419,11 @@ async def get_contract_warnings(current_user=Depends(get_current_user)):
 async def get_closed_won_deals(
     unattached_only: bool = True,
     current_user=Depends(get_current_user),
+    pg: AsyncSession = Depends(get_session),
 ):
     """Get Closed Won deals from Zoho, optionally only those not yet attached to any contract."""
     db = get_db()
-    filt = {"stage": "Closed Won"}
-    deals = await db.deals.find(filt, {"_id": 0}).sort("created_at", -1).to_list(1000)
+    deals = [api_doc(d) for d in await DealsRepository(pg).list_deals_in_stage("Closed Won", limit=1000)]
 
     if unattached_only:
         # Find all deal_ids already attached to contracts (scoped by user's contract access)
@@ -432,10 +436,11 @@ async def get_closed_won_deals(
         deals = [d for d in deals if d.get("deal_id") not in attached_ids and d.get("zoho_deal_id") not in attached_ids]
 
     # Enrich with account info
+    acc_names = {a.account_id: a.name for a in await AccountsRepository(pg).get_accounts_by_ids(
+        [d["account_id"] for d in deals if d.get("account_id")])}
     for d in deals:
         if d.get("account_id"):
-            acc = await db.accounts.find_one({"account_id": d["account_id"]}, {"_id": 0, "name": 1})
-            d["account_name"] = acc["name"] if acc else d.get("account_name")
+            d["account_name"] = acc_names[d["account_id"]] if d["account_id"] in acc_names else d.get("account_name")
 
     return {"items": deals, "total": len(deals)}
 
@@ -444,20 +449,14 @@ async def get_closed_won_deals(
     "/contracts/deal-pipeline",
     dependencies=[Depends(require_ai_permission("contracts.view"))],
 )
-async def get_deal_pipeline(test_only: bool = None, current_user=Depends(get_current_user)):
+async def get_deal_pipeline(test_only: bool = None, current_user=Depends(get_current_user),
+                            pg: AsyncSession = Depends(get_session)):
     """Get Closed Won deals split into unassigned and active-contract groups."""
     db = get_db()
 
-    # Build deal filter
-    deal_filter = {"stage": "Closed Won"}
-    if test_only is True:
-        deal_filter["is_test_data"] = True
-    elif test_only is False:
-        deal_filter["is_test_data"] = {"$ne": True}
-    # If test_only is None, no filter (all data)
-
-    # Get all Closed Won deals
-    closed_won = await db.deals.find(deal_filter, {"_id": 0}).sort("created_at", -1).to_list(5000)
+    # Get all Closed Won deals (test_only None = all data)
+    closed_won = [api_doc(d) for d in await DealsRepository(pg).list_deals_in_stage(
+        "Closed Won", test_only=test_only, limit=5000)]
 
     # Build map of deal_id -> contract(s)
     contract_filter = {"status": "active"}
@@ -504,7 +503,8 @@ async def get_deal_pipeline(test_only: bool = None, current_user=Depends(get_cur
     "/contracts/import-deal",
     dependencies=[Depends(require_ai_permission("contracts.edit"))],
 )
-async def import_deal_to_contract(data: dict, current_user=Depends(get_current_user)):
+async def import_deal_to_contract(data: dict, current_user=Depends(get_current_user),
+                                  pg: AsyncSession = Depends(get_session)):
     """Accept a Closed Won deal and attach it to an existing or new contract."""
     if not has_perm(current_user, "contracts.edit") and not has_perm(current_user, "contracts.edit.all"):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
@@ -516,12 +516,10 @@ async def import_deal_to_contract(data: dict, current_user=Depends(get_current_u
         raise HTTPException(status_code=400, detail="deal_id is required")
 
     # Fetch the deal
-    deal = await db.deals.find_one(
-        {"$or": [{"deal_id": deal_id}, {"zoho_deal_id": deal_id}]},
-        {"_id": 0}
-    )
-    if not deal:
+    deal_model = await DealsRepository(pg).get_deal_by_id_or_zoho_id(deal_id)
+    if not deal_model:
         raise HTTPException(status_code=404, detail="Deal not found")
+    deal = api_doc(deal_model)
 
     # If creating a new contract for this deal
     if not contract_id and data.get("create_contract"):
@@ -531,9 +529,9 @@ async def import_deal_to_contract(data: dict, current_user=Depends(get_current_u
 
         account_name = deal.get("account_name", "")
         if deal.get("account_id"):
-            acc = await db.accounts.find_one({"account_id": deal["account_id"]}, {"_id": 0, "name": 1})
+            acc = await AccountsRepository(pg).get_account(deal["account_id"])
             if acc:
-                account_name = acc["name"]
+                account_name = acc.name
 
         new_contract = {
             "contract_id": new_contract_id,
@@ -1307,7 +1305,8 @@ async def detach_project_from_contract(
     "/contracts/{contract_id}",
     dependencies=[Depends(require_ai_permission("contracts.view"))],
 )
-async def get_contract(contract_id: str, current_user=Depends(get_current_user)):
+async def get_contract(contract_id: str, current_user=Depends(get_current_user),
+                       pg: AsyncSession = Depends(get_session)):
     db = get_db()
     rbac_filter = await get_contract_filter(current_user)
     query = {"contract_id": contract_id}
@@ -1354,13 +1353,10 @@ async def get_contract(contract_id: str, current_user=Depends(get_current_user))
         doc["projects"] = list(projects_by_id.values())
 
     if doc.get("deal_ids"):
-        deals = await db.deals.find(
-            {"deal_id": {"$in": doc["deal_ids"]}}, {"_id": 0}
-        ).to_list(100)
+        deals_repo = DealsRepository(pg)
+        deals = [api_doc(d) for d in (await deals_repo.get_deals_by_ids(doc["deal_ids"]))[:100]]
         # Also check zoho_deal_id matches
-        zoho_deals = await db.deals.find(
-            {"zoho_deal_id": {"$in": doc["deal_ids"]}}, {"_id": 0}
-        ).to_list(100)
+        zoho_deals = [api_doc(d) for d in await deals_repo.get_deals_by_zoho_ids(doc["deal_ids"], limit=100)]
         all_deals = {d.get("deal_id") or d.get("zoho_deal_id"): d for d in deals + zoho_deals}
         doc["deals"] = list(all_deals.values())
 

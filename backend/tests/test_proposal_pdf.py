@@ -26,6 +26,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from conftest import request_route, seed_opportunity
+
 
 os.environ.setdefault(
     "JWT_SECRET", "test-secret-for-unit-tests-only-not-for-production"
@@ -141,6 +143,42 @@ def _user(role="director", perms=None, tenant_id=None):
     )
 
 
+# ---------------------------------------------------------------------------
+# HTTP seam (Phase 3a step 5, D42). Opportunities live in Postgres, reached
+# through the get_session override; proposals and opportunity_sows stay on
+# the fake db, injected through the get_db override.
+# ---------------------------------------------------------------------------
+
+
+def _path(template, **params):
+    return template.format(**params)
+
+
+async def _api(make_client, db, user, method, path, *, body=None, params=None):
+    """The PDF response, as the fields the tests read off the old Response."""
+    from fastapi import HTTPException
+
+    from database import get_db
+    from routes.proposals import router
+
+    resp = await request_route(make_client, [(router, "/api/sales-ops")], user, method, path,
+                               body=body, params=params, overrides={get_db: lambda: db})
+    if resp.status_code >= 400:
+        raise HTTPException(status_code=resp.status_code, detail=resp.json().get("detail"))
+    return {
+        "media_type": resp.headers.get("content-type", "").split(";")[0],
+        "body": resp.content,
+        "headers": resp.headers,
+    }
+
+
+async def _seed_pg(pg_session, db):
+    """Copy the opportunities the Mongo fake held into Postgres."""
+    for opp in db.opportunities._rows:
+        await seed_opportunity(pg_session, **opp)
+
+
+
 def _setup(monkeypatch, *, proposal_doc, opportunity_doc=None, sow_docs=None):
     proposals = _Coll([proposal_doc] if proposal_doc else [])
     opportunities = _Coll([opportunity_doc] if opportunity_doc else [])
@@ -165,23 +203,21 @@ def _setup(monkeypatch, *, proposal_doc, opportunity_doc=None, sow_docs=None):
 
 
 @pytest.mark.asyncio
-async def test_pdf_endpoint_returns_application_pdf_for_authorized_user(monkeypatch):
-    from routes.proposals import download_proposal_pdf
+async def test_pdf_endpoint_returns_application_pdf_for_authorized_user(pg_session, pg_app_client, monkeypatch):
     db = _setup(
         monkeypatch,
         proposal_doc=_proposal(),
         opportunity_doc=_opportunity(),
         sow_docs=[_sow()],
     )
-    resp = await download_proposal_pdf(
-        proposal_id="prop_001", db=db, current_user=_user(),
-    )
-    assert resp.media_type == "application/pdf"
-    body = resp.body
+    await _seed_pg(pg_session, db)
+    resp = await _api(pg_app_client, db, _user(), "GET", _path("/api/sales-ops/proposals/{proposal_id}/pdf", proposal_id="prop_001"))
+    assert resp["media_type"] == "application/pdf"
+    body = resp["body"]
     assert isinstance(body, (bytes, bytearray))
     assert body.startswith(b"%PDF-")
     assert len(body) > 500  # non-trivial PDF, not an empty placeholder
-    cd = resp.headers.get("content-disposition", "")
+    cd = resp["headers"].get("content-disposition", "")
     assert cd.startswith("inline;")
     assert cd.endswith('.pdf"')
 
@@ -235,11 +271,10 @@ async def test_pdf_endpoint_denies_user_without_proposal_view_permission(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_pdf_body_uses_proposal_content_and_sow_data(monkeypatch):
+async def test_pdf_body_uses_proposal_content_and_sow_data(pg_session, pg_app_client, monkeypatch):
     """The PDF must draw on the EXISTING proposal content + SOW data
     rather than a synthetic template. We inspect the rendered bytes
     for distinctive markers from the fixtures."""
-    from routes.proposals import download_proposal_pdf
     db = _setup(
         monkeypatch,
         proposal_doc=_proposal(
@@ -249,10 +284,9 @@ async def test_pdf_body_uses_proposal_content_and_sow_data(monkeypatch):
         opportunity_doc=_opportunity(account_name="Acme Industries"),
         sow_docs=[_sow(name="Acme UC Migration — Field Services")],
     )
-    resp = await download_proposal_pdf(
-        proposal_id="prop_001", db=db, current_user=_user(),
-    )
-    body = bytes(resp.body)
+    await _seed_pg(pg_session, db)
+    resp = await _api(pg_app_client, db, _user(), "GET", _path("/api/sales-ops/proposals/{proposal_id}/pdf", proposal_id="prop_001"))
+    body = bytes(resp["body"])
     # reportlab compresses content streams (FlateDecode) so the rendered
     # body text is not searchable as plain bytes. The PDF info dict
     # (Title field) is NOT compressed, so it is the reliable plain-text

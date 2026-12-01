@@ -1,0 +1,88 @@
+{
+  "domain": "postgres (3a)",
+  "name": "finance_commissions_overview",
+  "request": {
+    "auth": true,
+    "method": "GET",
+    "path": "/api/finance/commissions/overview"
+  },
+  "sample": {
+    "commissions": {
+      "by_status": {
+        "paid": 1,
+        "pending": 1
+      },
+      "by_user": [
+        {
+          "count": 1,
+          "owed": 9500.0,
+          "paid": 9500.0,
+          "potential": 9500.0,
+          "user_id": "user_test_salesrep",
+          "user_name": "Steve Rogers"
+        },
+        {
+          "count": 1,
+          "owed": 4750.0,
+          "paid": 0.0,
+          "potential": 4750.0,
+          "user_id": "user_test_agent",
+          "user_name": "Natasha Romanoff"
+        }
+      ],
+      "count": 2,
+      "total_owed": 14250.0,
+      "total_paid": 9500.0,
+      "total_potential": 14250.0
+    },
+    "invoices": {
+      "count": 2,
+      "outstanding": 71500,
+      "paid": 0,
+      "total": 71500
+    },
+    "zoho_commissions": {
+      "agent_total": 0,
+      "by_rep": [],
+      "count": 0,
+      "dir_total": 0,
+      "rep_total": 0
+    }
+  },
+  "shape": {
+    "commissions": {
+      "by_status": {
+        "paid": "int",
+        "pending": "int"
+      },
+      "by_user": [
+        {
+          "count": "int",
+          "owed": "float",
+          "paid": "float",
+          "potential": "float",
+          "user_id": "str",
+          "user_name": "str"
+        }
+      ],
+      "count": "int",
+      "total_owed": "float",
+      "total_paid": "float",
+      "total_potential": "float"
+    },
+    "invoices": {
+      "count": "int",
+      "outstanding": "int",
+      "paid": "int",
+      "total": "int"
+    },
+    "zoho_commissions": {
+      "agent_total": "int",
+      "by_rep": [],
+      "count": "int",
+      "dir_total": "int",
+      "rep_total": "int"
+    }
+  },
+  "status": 200
+}
