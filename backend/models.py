@@ -324,9 +324,12 @@ class Account(BaseModel):
     partner_tier: Optional[str] = None  # gold, silver, bronze
     partner_since: Optional[datetime] = None
     partner_commission_rate: Optional[float] = None  # Percentage
-    partner_active_deals_count: int = 0
-    partner_total_revenue: float = 0.0
-    partner_status: str = "active"  # active, inactive, suspended (legacy operational status)
+    # Phase 3 D38: never fabricate. These three are stored only by
+    # scripts/tag_partner_accounts.py (all three) and AccountUpdate (partner_status);
+    # an account that never had them returns null, not 0 / 0.0 / "active".
+    partner_active_deals_count: Optional[int] = None
+    partner_total_revenue: Optional[float] = None
+    partner_status: Optional[str] = None  # active, inactive, suspended (legacy operational status)
     # Signed-partnership tracking (director ask — managed from Partners tab).
     partnership_status: Optional[str] = None  # one of PARTNERSHIP_STATUSES
     partnership_signed_date: Optional[datetime] = None
@@ -338,6 +341,17 @@ class Account(BaseModel):
     commission_rate: Optional[float] = None  # percentage, 0-100
     is_test_data: bool = False
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    # ---- Phase 3 D24: keys stored by writers but absent from the Mongo-era model ----
+    assigned_sales_rep_name: Optional[str] = None
+    assigned_agent_name: Optional[str] = None
+    created_by: Optional[str] = None
+    source: Optional[str] = None                   # "local" (crm.py) / Zoho sync
+    account_owner_zoho_id: Optional[str] = None    # services/zoho_service.py sync
+    account_owner_name: Optional[str] = None
+    account_owner_email: Optional[str] = None
+    account_manager_zoho_id: Optional[str] = None
+    account_manager_name: Optional[str] = None
+    account_manager_email: Optional[str] = None
 
 
 class AccountCreate(BaseModel):
@@ -413,11 +427,12 @@ class Contact(BaseModel):
     is_test_data: bool = False
     assigned_sales_rep_id: Optional[str] = None
     assigned_sales_rep_name: Optional[str] = None
-    assigned_agent_id: Optional[str] = None
-    probability: int = 0
-    description: Optional[str] = None
-    zoho_deal_id: Optional[str] = None
+    # Phase 3 D39/D40: `assigned_agent_id`, `probability`, `description` and
+    # `zoho_deal_id` removed. No contact writer (routes/contacts.py create/update,
+    # seeds/seed_contacts.py, seeds/seed_test_contacts.py) ever stored them.
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    # ---- Phase 3 D24 ----
+    updated_at: Optional[datetime] = None          # contacts.py update / seeds
 
 
 class DealCreate(BaseModel):
@@ -1101,20 +1116,51 @@ class InvoiceUpdate(BaseModel):
 
 # ---- Commission Models ----
 class Commission(BaseModel):
+    """One row of ``commissions``. The collection holds three document kinds
+    (Phase 3 D25): deal payout lines, commission plans (``tiers``/``totals``;
+    routes/commissions.py) and referral-MRR payout lines (routes/finance_referral_mrr.py).
+
+    Phase 3 D24: this is the STORED model, so it carries every key any writer
+    stores. Fields a writer can omit are Optional (default unchanged) so a row of
+    any kind validates; request models (CommissionCreate) are unchanged.
+    """
     commission_id: str
     deal_id: str
     deal_name: Optional[str] = None
-    user_id: str
+    user_id: Optional[str] = None            # plans carry no user_id
     user_name: Optional[str] = None
-    commission_type: str = "agent"
-    amount_owed: float = 0.0
-    amount_paid: float = 0.0
-    potential_amount: float = 0.0
-    commission_rate: float = 0.0
+    commission_type: Optional[str] = "agent"
+    amount_owed: Optional[float] = 0.0
+    amount_paid: Optional[float] = 0.0
+    potential_amount: Optional[float] = 0.0
+    commission_rate: Optional[float] = 0.0
     status: str = "pending"
     notes: Optional[str] = None
     paid_date: Optional[str] = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    # ---- Phase 3 D24: keys stored by writers but absent from the Mongo-era model ----
+    updated_at: Optional[datetime] = None
+    created_by: Optional[str] = None
+    is_test_data: Optional[bool] = None
+    approved_by: Optional[str] = None        # financials.py CAS transitions
+    approved_at: Optional[datetime] = None
+    rejected_by: Optional[str] = None
+    rejected_at: Optional[datetime] = None
+    rejection_reason: Optional[str] = None
+    paid_by: Optional[str] = None            # financials.py pay transition (pipeline update)
+    source: Optional[str] = None             # referral_mrr lines
+    source_record_id: Optional[str] = None
+    tier_number: Optional[int] = None
+    tier_name: Optional[str] = None
+    period: Optional[str] = None
+    partner_name: Optional[str] = None
+    account_number: Optional[str] = None
+    template_id: Optional[str] = None        # plan documents
+    revenue: Optional[float] = None
+    cost_type: Optional[str] = None
+    cost_value: Optional[float] = None
+    tiers: Optional[List[Dict[str, Any]]] = None
+    totals: Optional[Dict[str, Any]] = None
 
 
 class CommissionCreate(BaseModel):
@@ -2723,6 +2769,9 @@ class DashboardWidget(BaseModel):
     title: str
     config: dict = Field(default_factory=dict)
     layout: dict = Field(default_factory=lambda: {"x": 0, "y": 0, "w": 4, "h": 3})
+    # ---- Phase 3 D24: keys present on stored widgets (seed_all) ----
+    position: Optional[Dict[str, Any]] = None
+    refresh_interval: Optional[int] = None
 
 class Dashboard(BaseModel):
     """User's custom dashboard configuration."""
@@ -2734,6 +2783,7 @@ class Dashboard(BaseModel):
     order: int = 0  # Tab order
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    is_test_data: Optional[bool] = None  # Phase 3 D24 (seed_all)
 
 
 class DashboardCreate(BaseModel):
@@ -2955,7 +3005,7 @@ class ContactUpdate(BaseModel):
 class Deal(BaseModel):
     deal_id: str
     name: str
-    account_id: str
+    account_id: Optional[str]  # None = Zoho deal with no account (D41)
     account_name: Optional[str] = None
     stage: str = "Prospecting"
     amount: float = 0.0
@@ -2970,6 +3020,22 @@ class Deal(BaseModel):
     zoho_deal_id: Optional[str] = None
     is_test_data: bool = False
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    # ---- Phase 3 D24: keys stored by writers but absent from the Mongo-era model ----
+    source: Optional[str] = None                        # "local" (crm.py) / Zoho
+    deal_owner_email: Optional[str] = None              # Zoho sync
+    deal_owner_zoho_id: Optional[str] = None
+    agent_of_record_id: Optional[str] = None
+    agent_of_record_name: Optional[str] = None
+    deal_types: Optional[List[str]] = None
+    commission_payment_method: Optional[str] = None     # convert_opportunity_to_deal
+    converted_from_opportunity_id: Optional[str] = None
+    commission_id: Optional[str] = None                 # commissions.create_commission_plan
+    commission_plan_id: Optional[str] = None
+    zoho_synced_at: Optional[datetime] = None
+    enriched_at: Optional[datetime] = None              # Zoho enrichment
+    zoho_notes: Optional[List[Dict[str, Any]]] = None
+    zoho_attachments: Optional[List[Dict[str, Any]]] = None
+    pandadoc_documents: Optional[List[Dict[str, Any]]] = None
 
 
 

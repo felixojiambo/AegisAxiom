@@ -31,6 +31,24 @@ from db.models.roles import RoleRow  # noqa: F401
 from db.models.permissions import PermissionRow  # noqa: F401
 from db.models.policies import PolicyRow, PolicyTargetRow  # noqa: F401
 from db.models.audit import AuditLogRow  # noqa: F401
+# Phase 3a — CRM & Sales core.
+from db.models.crm import (  # noqa: F401
+    AccountRow,
+    ContactRow,
+    DealRow,
+    OpportunityRow,
+    OpportunityCounterRow,
+    PartnerApplicationRow,
+)
+from db.models.catalog import (  # noqa: F401
+    DistributorRow,
+    ProductRow,
+    DefaultResourceTypeRow,
+    SowMilestoneTemplateRow,
+    SowMilestoneTemplateMilestoneRow,
+)
+from db.models.commissions import CommissionRow, CommissionTemplateRow  # noqa: F401
+from db.models.dashboards import DashboardRow  # noqa: F401
 
 __all__ = [
     "TenantRow",
@@ -46,4 +64,18 @@ __all__ = [
     "PolicyRow",
     "PolicyTargetRow",
     "AuditLogRow",
+    "AccountRow",
+    "ContactRow",
+    "DealRow",
+    "OpportunityRow",
+    "OpportunityCounterRow",
+    "PartnerApplicationRow",
+    "DistributorRow",
+    "ProductRow",
+    "DefaultResourceTypeRow",
+    "SowMilestoneTemplateRow",
+    "SowMilestoneTemplateMilestoneRow",
+    "CommissionRow",
+    "CommissionTemplateRow",
+    "DashboardRow",
 ]
