@@ -1,4 +1,8 @@
 {
+  "additive": {
+    "items[].assigned_sales_rep_id": "null",
+    "items[].assigned_sales_rep_name": "null"
+  },
   "domain": "mongo (3a)",
   "name": "contacts_list",
   "request": {

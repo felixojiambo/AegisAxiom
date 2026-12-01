@@ -1,4 +1,27 @@
 {
+  "additive": {
+    "items[].account_number": "null",
+    "items[].approved_at": "null",
+    "items[].approved_by": "null",
+    "items[].cost_type": "null",
+    "items[].cost_value": "null",
+    "items[].created_by": "null",
+    "items[].paid_by": "null",
+    "items[].partner_name": "null",
+    "items[].period": "null",
+    "items[].rejected_at": "null",
+    "items[].rejected_by": "null",
+    "items[].rejection_reason": "null",
+    "items[].revenue": "null",
+    "items[].source": "null",
+    "items[].source_record_id": "null",
+    "items[].template_id": "null",
+    "items[].tier_name": "null",
+    "items[].tier_number": "null",
+    "items[].tiers": "null",
+    "items[].totals": "null",
+    "items[].updated_at": "null"
+  },
   "domain": "mongo (3a)",
   "name": "commission_plans_list",
   "request": {

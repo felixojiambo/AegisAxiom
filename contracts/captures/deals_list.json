@@ -1,4 +1,21 @@
 {
+  "additive": {
+    "items[].agent_of_record_id": "null",
+    "items[].agent_of_record_name": "null",
+    "items[].commission_id": "null",
+    "items[].commission_payment_method": "null",
+    "items[].commission_plan_id": "null",
+    "items[].converted_from_opportunity_id": "null",
+    "items[].deal_owner_email": "null",
+    "items[].deal_owner_zoho_id": "null",
+    "items[].deal_types": "null",
+    "items[].enriched_at": "null",
+    "items[].pandadoc_documents": "null",
+    "items[].source": "null",
+    "items[].zoho_attachments": "null",
+    "items[].zoho_notes": "null",
+    "items[].zoho_synced_at": "null"
+  },
   "domain": "mongo (3a)",
   "name": "deals_list",
   "request": {

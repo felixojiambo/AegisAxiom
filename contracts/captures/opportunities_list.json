@@ -1,4 +1,11 @@
 {
+  "additive": {
+    "items[].close_date": "null",
+    "items[].deleted_at": "null",
+    "items[].deleted_by": "null",
+    "items[].sales_ops_stage": "null",
+    "items[].tracking_number": "null"
+  },
   "domain": "mongo (3a)",
   "name": "opportunities_list",
   "request": {

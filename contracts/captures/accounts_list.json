@@ -1,4 +1,23 @@
 {
+  "additive": {
+    "items[].account_manager_email": "null",
+    "items[].account_manager_name": "null",
+    "items[].account_manager_zoho_id": "null",
+    "items[].account_owner_email": "null",
+    "items[].account_owner_name": "null",
+    "items[].account_owner_zoho_id": "null",
+    "items[].commission_rate": "null",
+    "items[].created_by": "null",
+    "items[].partner_active_deals_count": "null",
+    "items[].partner_commission_rate": "null",
+    "items[].partner_since": "null",
+    "items[].partner_status": "null",
+    "items[].partner_tier": "null",
+    "items[].partner_total_revenue": "null",
+    "items[].partnership_signed_date": "null",
+    "items[].partnership_status": "null",
+    "items[].source": "null"
+  },
   "domain": "mongo (3a)",
   "name": "accounts_list",
   "request": {

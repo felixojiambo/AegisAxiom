@@ -41,6 +41,21 @@ OPAQUE SUBTREES
     record, so a typo or a renamed field cannot silently widen the gap.
     `record` keeps an existing file's declaration; `--opaque PATH` replaces it.
 
+DECLARED ADDITIVE KEYS
+    A capture may declare `"additive": {"items[].source": "null", ...}`: keys a
+    cutover adds on purpose, each by its printed path and its expected shape.
+    Compare suppresses the `+` line for a declared key ONLY while the key's
+    actual shape equals the declared one. A key declared "null" that starts
+    carrying a value still prints, so a new difference is never hidden. A
+    declaration whose parent does not resolve in the stored shape, or whose key
+    the stored shape already has, fails compare. Write declarations with
+    `declare <name> --additive PATH=SHAPE` (no backend call). `record` absorbs
+    the keys into the baseline and drops the declarations it absorbed.
+
+NUMBERS
+    JSON has one number type. `int` and `float` are compared as one type
+    (`50000` vs `50000.0` is not a retype); every other type is compared exactly.
+
 WHY SHAPE, NOT BYTES
     Plan §A2/§A3 move a domain's storage, not its API. A cutover is correct when
     the response *shape* is unchanged: no key added, no key removed, no key
@@ -202,8 +217,32 @@ def sanitize(value: Any, key: Optional[str] = None) -> Any:
 # --------------------------------------------------------------------------
 # Structural diff
 # --------------------------------------------------------------------------
+_NUMBER_TYPES = {"int", "float"}
+
+
+def _scalar_types(shape: str) -> frozenset:
+    """A scalar shape ("int", "float|str", ...) as a set of types, with int and
+    float folded into one JSON number type."""
+    return frozenset("number" if t in _NUMBER_TYPES else t for t in shape.split("|"))
+
+
+def shapes_equal(a: Any, b: Any) -> bool:
+    """Shape equality with int/float as one number type (used for additive
+    declarations; diff_shape applies the same rule per scalar)."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        return set(a) == set(b) and all(shapes_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        if not a or not b:
+            return not a and not b
+        return shapes_equal(a[0], b[0])
+    if isinstance(a, str) and isinstance(b, str):
+        return _scalar_types(a) == _scalar_types(b)
+    return a == b
+
+
 def diff_shape(expected: Any, actual: Any, path: str = "",
-               opaque: frozenset = frozenset()) -> List[str]:
+               opaque: frozenset = frozenset(),
+               additive: Optional[Dict[str, Any]] = None) -> List[str]:
     """Return human-readable structural differences. `+` added, `-` removed,
     `~` retyped. A `null` on either side never counts as a retype.
 
@@ -211,9 +250,14 @@ def diff_shape(expected: Any, actual: Any, path: str = "",
     (`items[].details`). The KEY at an opaque path is still checked by its
     parent (added/removed), but nothing beneath it is compared: the subtree is a
     payload whose shape varies by design. Which paths are opaque is declared
-    per capture file (`"opaque": [...]`), never in this code."""
+    per capture file (`"opaque": [...]`), never in this code.
+
+    `additive` maps printed paths (`items[].source`) to declared shapes. An
+    added key at a declared path is not reported while its actual shape equals
+    the declared one (see DECLARED ADDITIVE KEYS)."""
     here = path or "<root>"
     out: List[str] = []
+    additive = additive or {}
     if path and path in opaque:
         return out
 
@@ -221,14 +265,18 @@ def diff_shape(expected: Any, actual: Any, path: str = "",
         for k in sorted(set(expected) - set(actual)):
             out.append("- {}.{} (was {})".format(here, k, json_brief(expected[k])))
         for k in sorted(set(actual) - set(expected)):
-            out.append("+ {}.{} ({})".format(here, k, json_brief(actual[k])))
+            added = "{}.{}".format(here, k)
+            if added in additive and shapes_equal(additive[added], actual[k]):
+                continue
+            note = " [declared additive: {}]".format(json_brief(additive[added])) if added in additive else ""
+            out.append("+ {} ({}){}".format(added, json_brief(actual[k]), note))
         for k in sorted(set(actual) & set(expected)):
-            out.extend(diff_shape(expected[k], actual[k], "{}.{}".format(here, k) if path else k, opaque))
+            out.extend(diff_shape(expected[k], actual[k], "{}.{}".format(here, k) if path else k, opaque, additive))
         return out
 
     if isinstance(expected, list) and isinstance(actual, list):
         if expected and actual:
-            out.extend(diff_shape(expected[0], actual[0], here + "[]", opaque))
+            out.extend(diff_shape(expected[0], actual[0], here + "[]", opaque, additive))
         # An empty list on either side carries no shape information; the
         # endpoint simply had no rows this run. Not a contract change.
         return out
@@ -236,6 +284,8 @@ def diff_shape(expected: Any, actual: Any, path: str = "",
     if expected != actual:
         if "null" in (expected, actual) and not (isinstance(expected, (dict, list)) or isinstance(actual, (dict, list))):
             return out
+        if isinstance(expected, str) and isinstance(actual, str) and _scalar_types(expected) == _scalar_types(actual):
+            return out   # int vs float: one JSON number type
         out.append("~ {} ({} -> {})".format(here, json_brief(expected), json_brief(actual)))
     return out
 
@@ -278,6 +328,43 @@ def load_opaque(stored: Dict[str, Any]) -> Tuple[frozenset, List[str]]:
     known = set(shape_paths(stored.get("shape")))
     bad = ["opaque path '{}' does not exist in the stored shape".format(p) for p in raw if p not in known]
     return frozenset(raw), bad
+
+
+def _split_added_path(p: str) -> Tuple[str, str]:
+    """`items[].source` -> ("items[]", "source"); `<root>.x` -> ("<root>", "x")."""
+    parent, _, key = p.rpartition(".")
+    return parent, key
+
+
+def load_additive(stored: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
+    """The capture's declared additive keys, plus any declaration that is
+    malformed, whose parent does not resolve in the stored shape, or whose key
+    the stored shape already has (then it is not additive)."""
+    raw = stored.get("additive") or {}
+    if not isinstance(raw, dict) or not all(isinstance(p, str) and p for p in raw):
+        return {}, ["additive must be an object of {path: shape}"]
+    known = set(shape_paths(stored.get("shape")))
+    bad = []
+    for p in sorted(raw):
+        parent, key = _split_added_path(p)
+        if not parent or not key:
+            bad.append("additive path '{}' is not <parent>.<key>".format(p))
+            continue
+        if parent != "<root>" and parent not in known:
+            bad.append("additive path '{}': parent '{}' does not exist in the stored shape".format(p, parent))
+        own = key if parent == "<root>" else p
+        if own in known:
+            bad.append("additive path '{}' already exists in the stored shape".format(p))
+    return dict(raw), bad
+
+
+def parse_shape_literal(text: str) -> Any:
+    """`null` / `str` / `int|str` stay scalar shape strings; JSON (`{...}`,
+    `[...]`) is parsed for object/list shapes."""
+    text = text.strip()
+    if text[:1] in "{[":
+        return json.loads(text)
+    return text
 
 
 def json_brief(value: Any) -> str:
@@ -453,10 +540,19 @@ def cmd_record(args: argparse.Namespace) -> int:
 
             out_path = os.path.join(args.dir, spec["name"] + ".json")
             # Opaque declarations survive a re-record; --opaque replaces them.
-            opaque_decl = list(args.opaque) if args.opaque else []
-            if not opaque_decl and os.path.exists(out_path):
+            previous: Dict[str, Any] = {}
+            if os.path.exists(out_path):
                 with open(out_path, "r", encoding="utf-8") as fh:
-                    opaque_decl = list(json.load(fh).get("opaque") or [])
+                    previous = json.load(fh)
+            opaque_decl = list(args.opaque) if args.opaque else list(previous.get("opaque") or [])
+            # Additive declarations the new baseline absorbed are dropped; the
+            # rest survive (their keys were absent from this run's rows).
+            kept, _ = load_additive({"shape": record["shape"], "additive": previous.get("additive") or {}})
+            known = set(shape_paths(record["shape"]))
+            kept = {p: s for p, s in kept.items()
+                    if (_split_added_path(p)[1] if _split_added_path(p)[0] == "<root>" else p) not in known}
+            if kept:
+                record["additive"] = kept
             if opaque_decl:
                 record["opaque"] = sorted(set(opaque_decl))
                 _, bad = load_opaque(record)
@@ -479,6 +575,35 @@ def cmd_record(args: argparse.Namespace) -> int:
         return 1
 
     print("[contract] PASS recorded={} dir={}".format(len(written), args.dir))
+    return 0
+
+
+def cmd_declare(args: argparse.Namespace) -> int:
+    """Add additive-key declarations to ONE existing capture. No backend call."""
+    if len(args.names) != 1 or not args.additive:
+        usage_error("declare needs exactly one capture name and at least one --additive PATH=SHAPE")
+    name = args.names[0]
+    path = os.path.join(args.dir, name + ".json")
+    if not os.path.exists(path):
+        usage_error("no capture {}".format(path))
+    with open(path, "r", encoding="utf-8") as fh:
+        stored = json.load(fh)
+    decl = dict(stored.get("additive") or {})
+    for item in args.additive:
+        p, sep, shape = item.partition("=")
+        if not sep or not p or not shape:
+            usage_error("--additive expects PATH=SHAPE, got '{}'".format(item))
+        decl[p] = parse_shape_literal(shape)
+    stored["additive"] = dict(sorted(decl.items()))
+    _, bad = load_additive(stored)
+    if bad:
+        for b in bad:
+            print("[contract] ERROR {} {}".format(name, b))
+        return 1
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(stored, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    print("[contract] DECLARE {} additive={}".format(name, len(stored["additive"])))
     return 0
 
 
@@ -515,10 +640,11 @@ def cmd_compare(args: argparse.Namespace) -> int:
                 status, payload = fetch(client, args.base_url, spec, token)
 
             opaque, opaque_errors = load_opaque(stored)
-            problems: List[str] = ["! " + e for e in opaque_errors]
+            additive, additive_errors = load_additive(stored)
+            problems: List[str] = ["! " + e for e in opaque_errors + additive_errors]
             if status != stored.get("status"):
                 problems.append("! status ({} -> {})".format(stored.get("status"), status))
-            problems.extend(diff_shape(stored.get("shape"), shape_of(payload), opaque=opaque))
+            problems.extend(diff_shape(stored.get("shape"), shape_of(payload), opaque=opaque, additive=additive))
             if strict:
                 problems.extend(diff_values(stored.get("sample"), sanitize(payload)))
 
@@ -529,9 +655,10 @@ def cmd_compare(args: argparse.Namespace) -> int:
                     print("[contract] DIFF {} {}".format(spec["name"], p))
                 print("[contract] FAIL {}".format(spec["name"]))
             else:
-                print("[contract] OK {} status={} domain={}{}".format(
+                print("[contract] OK {} status={} domain={}{}{}".format(
                     spec["name"], status, stored.get("domain", "unknown"),
-                    " opaque={}".format(",".join(sorted(opaque))) if opaque else ""))
+                    " opaque={}".format(",".join(sorted(opaque))) if opaque else "",
+                    " additive={}".format(len(additive)) if additive else ""))
 
     mode = "shape+values" if strict else "shape-only"
     if failures:
@@ -544,7 +671,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["record", "compare"])
+    ap.add_argument("mode", choices=["record", "compare", "declare"])
     ap.add_argument("names", nargs="*",
                     help="record: the endpoint names to (re)record; compare: ignored (every capture is checked)")
     ap.add_argument("--dir", default="/harness/captures", help="capture directory")
@@ -556,6 +683,8 @@ def main() -> int:
     ap.add_argument("--domain", help="record: datastore label to store (overrides a re-recorded file's)")
     ap.add_argument("--opaque", action="append", metavar="PATH",
                     help="record: declare a subtree opaque (repeatable; replaces a re-recorded file's list)")
+    ap.add_argument("--additive", action="append", metavar="PATH=SHAPE",
+                    help="declare: an added key and its expected shape, e.g. 'items[].source=null' (repeatable)")
     # Value comparison is OFF by default: ids and timestamps are volatile, so a
     # value-strict default would cry wolf on every run and get switched off.
     ap.add_argument("--ignore-values", action="store_true", default=True,
@@ -572,6 +701,8 @@ def main() -> int:
         print("[contract] ERROR compare takes no endpoint names; it checks every capture in --dir")
         return 2
 
+    if args.mode == "declare":
+        return cmd_declare(args)
     try:
         return cmd_record(args) if args.mode == "record" else cmd_compare(args)
     except httpx.HTTPError as exc:
